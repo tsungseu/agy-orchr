@@ -181,7 +181,7 @@ export function control(s: Store, action: string, id?: string, start = true) {
         throw new Error('验收未通过或超出已批准预算。请停止并重新规划。')
       for (const t of r.tasks.filter((t) => t.result?.kind === 'question' && t.state === 'blocked')) {
         assert(
-          !s.questions(r.id, t.id).length && s.inbox(r.id, t.id).some((m) => m.type === 'reply'),
+          !s.questions(r.id, t.id, 1).length && s.hasPendingReply(r.id, t.id),
           '请先用 /orche send ' + t.id + ' 回复待处理问题',
         )
       }
@@ -199,18 +199,22 @@ export function sendMessage(s: Store, input: Json) {
     task = cleanData(input.task, '任务编号', 28)
   const id = input.messageId ? cleanData(input.messageId, 'messageId', 72) : uid()
   assert(/^[A-Za-z0-9_-]+$/.test(id), '消息编号格式错误')
-  return s.tx(() => {
+  let error = '问题编号不在当前任务或已经答复'
+  const packet = s.tx(() => {
     const r = s.get(input.run)
     const existing = s.db.prepare('SELECT * FROM events WHERE run=? AND id=?').get(r.id, id)
     if (existing) {
-      assert(
-        existing.sender === 'user' &&
-          existing.recipient === task &&
-          existing.text === text &&
-          (!input.replyTo || existing.replyTo === input.replyTo),
-        'messageId 重复且内容不同',
-      )
-      return existing
+      const sameTarget = existing.sender === 'user' && existing.recipient === task
+      if (sameTarget && existing.text === text && (!input.replyTo || existing.replyTo === input.replyTo))
+        return existing
+      error = 'messageId 重复且内容不同'
+      if (sameTarget && existing.type === 'reply' && r.approved && !isTerminal(r) && r.state !== 'stopping')
+        s.event(r.id, 'reply-ignored', error + ' · ' + task + ' · ' + text, {
+          sender: 'user',
+          task,
+          replyTo: String(existing.replyTo),
+        })
+      return
     }
     assert(r.approved && !isTerminal(r) && r.state !== 'stopping', '此运行尚未批准或已结束')
     const t = r.tasks.find((t) => t.id === task)
@@ -218,27 +222,27 @@ export function sendMessage(s: Store, input: Json) {
       t && !['plan', 'integrate', 'verify', 'test', 'baseline'].includes(t.kind),
       '请选择有效的智能体任务编号',
     )
-    assert(
+    const accepts =
       ['queued', 'running', 'blocked', 'failed'].includes(t.state) &&
-        !(t.state === 'running' && t.inputClosed),
-      '目标任务已结束输入，请将补充要求发往后续任务',
-    )
-    const pending = s.questions(r.id, t.id)
-    const q = input.replyTo
-      ? pending.find((m) => m.id === input.replyTo)
+      !(t.state === 'running' && t.inputClosed)
+    const pending = input.replyTo ? [] : s.questions(r.id, t.id, 2)
+    const replyTo = input.replyTo
+      ? cleanData(input.replyTo, '问题编号', 72)
       : pending.length === 1
-        ? pending[0]
+        ? pending[0].id
         : undefined
-    assert(!input.replyTo || q, '问题编号不在当前任务或已经答复')
-    if (q) s.ack(r.id, [q.id], 'processed', 'user')
-    return s.event(r.id, q ? 'reply' : 'send', text, {
+    if (!accepts) error = '目标任务已结束输入，请将补充要求发往后续任务'
+    if (replyTo) return s.reply(r.id, text, { sender: 'user', to: t.id, id, replyTo }, accepts)
+    assert(accepts, error)
+    return s.event(r.id, 'send', text, {
       sender: 'user',
       to: t.id,
       task: t.id,
-      dispatch: t.dispatch,
       id,
-      replyTo: q?.id,
       receipt: 'saved',
     })
   })
+  // Reject the request after committing any audit event for the rejected reply.
+  assert(packet, error)
+  return packet
 }

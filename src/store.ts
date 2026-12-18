@@ -4,6 +4,11 @@ import path from 'node:path'
 import { alive, assert, atomic, clip, hash, location, mkdir, now, scrub, uid } from './common.ts'
 import type { Artifact, EventRow, Notice, Run, Task } from './types.ts'
 
+const pendingInput =
+  "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type<>'note'"
+const linkedReply =
+  "a.run=q.run AND a.replyTo=q.id AND a.type='reply' AND a.recipient=q.sender AND (a.sender=q.recipient OR a.sender='user')"
+
 export const isTerminal = (r: Run) => ['delivered', 'stopped'].includes(r.state)
 export const usedTime = (r: Run) => r.elapsed + (r.clock ? Math.max(0, now() - r.clock) : 0)
 export function frozen(r: Run) {
@@ -79,6 +84,9 @@ export class Store {
       }
       this.db.exec(
         'CREATE INDEX IF NOT EXISTS replies ON events(run,replyTo,type);CREATE INDEX IF NOT EXISTS mailbox ON events(run,recipient,receipt,seq)',
+      )
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS pending_inputs ON events(run,recipient,receipt,seq) WHERE receipt IN ('saved','delivered') AND type<>'note'",
       )
     })
   }
@@ -209,29 +217,110 @@ export class Store {
       .all(run, since, ...(task ? [task, task] : []), limit) as unknown as EventRow[]
     return tail ? rows.reverse() : rows
   }
-  inbox(run: string, task: string) {
+  inbox(run: string, task: string, dispatch = '') {
+    // New inputs take precedence over context already seen by this dispatch.
+    const rows = this.db
+      .prepare(pendingInput + " ORDER BY (receipt='delivered' AND receivedBy=?),seq LIMIT 50")
+      .all(run, task, dispatch) as unknown as EventRow[]
+    if (rows.length < 50) {
+      const notes = this.db
+        .prepare(
+          "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type='note' ORDER BY seq LIMIT ?",
+        )
+        .all(run, task, 50 - rows.length) as unknown as EventRow[]
+      rows.push(...notes)
+    }
+    return rows
+  }
+  savedInputs(run: string, task: string) {
     return this.db
-      .prepare(
-        "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') ORDER BY seq LIMIT 50",
-      )
+      .prepare(pendingInput + " AND receipt='saved' ORDER BY seq LIMIT 50")
       .all(run, task) as unknown as EventRow[]
   }
-  questions(run: string, task?: string): EventRow[] {
+  hasNewInput(run: string, task: string, dispatch: string) {
+    return !!this.db
+      .prepare(pendingInput + " AND (receipt='saved' OR receivedBy<>?) LIMIT 1")
+      .get(run, task, dispatch)
+  }
+  question(run: string, id: string) {
+    return this.db
+      .prepare("SELECT * FROM events WHERE run=? AND id=? AND type='question'")
+      .get(run, id) as unknown as EventRow | undefined
+  }
+  hasPendingReply(run: string, task: string, question?: string) {
+    return !!this.db
+      .prepare(
+        'SELECT 1 FROM events a JOIN events q ON ' + linkedReply +
+          " WHERE a.run=? AND a.recipient=? AND q.type='question' AND a.receipt IN ('saved','delivered')" +
+          (question ? ' AND a.replyTo=?' : '') + ' LIMIT 1',
+      )
+      .get(run, task, ...(question ? [question] : []))
+  }
+  questions(run: string, task?: string, limit = -1): EventRow[] {
     return this.db
       .prepare(
         "SELECT q.* FROM events q WHERE q.run=? AND q.type='question'" +
           (task ? ' AND q.task=?' : '') +
-          " AND NOT EXISTS (SELECT 1 FROM events a WHERE a.run=q.run AND a.replyTo=q.id AND a.type='reply') ORDER BY q.seq",
+          ' AND NOT EXISTS (SELECT 1 FROM events a WHERE ' + linkedReply + ') ORDER BY q.seq LIMIT ?',
       )
-      .all(run, ...(task ? [task] : [])) as unknown as EventRow[]
+      .all(run, ...(task ? [task] : []), limit) as unknown as EventRow[]
   }
-  ack(run: string, ids: string[], state: 'delivered' | 'processed', dispatch: string) {
-    // Preserve the sender's dispatch. A receipt records the receiving dispatch separately.
+  reply(
+    run: string,
+    text: string,
+    opts: { sender: string; to: string; dispatch?: string; replyTo?: string; id?: string },
+    accepts: boolean,
+  ): EventRow | undefined {
+    if (!this.db.isTransaction) return this.tx(() => this.reply(run, text, opts, accepts))
+    const { sender, to, dispatch } = opts
+    const user = sender === 'user',
+      task = user ? to : sender
+    // Result messages have no replyTo. Only bind a peer response to a question
+    // actually delivered to this dispatch, including during live steering.
+    const parent = this.db
+      .prepare(
+        "SELECT q.id FROM events q WHERE q.run=? AND q.type='question' AND q.task=? AND q.sender=?" +
+          (user
+            ? ' AND q.id=?'
+            : " AND q.recipient=? AND (q.receivedBy=? OR EXISTS (SELECT 1 FROM events d WHERE d.run=q.run AND d.replyTo=q.id AND d.type='receipt' AND d.sender=q.recipient AND d.dispatch=?))") +
+          ' ORDER BY q.seq DESC LIMIT 1',
+      )
+      .get(run, to, to, ...(user ? [opts.replyTo || ''] : [sender, dispatch ?? null, dispatch ?? null]))
+    const replyTo = parent && String(parent.id)
+    const first = replyTo
+      ? (this.db
+          .prepare(
+            'SELECT a.* FROM events a JOIN events q ON ' + linkedReply +
+              ' WHERE q.run=? AND q.id=? ORDER BY a.seq LIMIT 1',
+          )
+          .get(run, replyTo) as unknown as EventRow | undefined)
+      : undefined
+    if (first && first.sender === sender && first.text === clip(scrub(text), 4800)) return first
+    if (accepts && replyTo && !first) {
+      const answer = this.event(run, 'reply', text, { ...opts, task, replyTo, receipt: 'saved' })
+      this.ack(run, [replyTo], 'processed', dispatch || sender)
+      return answer
+    }
+    this.event(run, 'reply-ignored', (first ? '答复冲突' : '迟到或未关联的答复') + ' · ' + to + ' · ' + text, {
+      task,
+      dispatch,
+      sender,
+      to: 'commander',
+      replyTo,
+    })
+  }
+  ack(run: string, ids: string[], state: 'delivered' | 'processed', dispatch: string): void {
+    if (!ids.length) return
+    if (!this.db.isTransaction) return this.tx(() => this.ack(run, ids, state, dispatch))
+    // Preserve the sender's dispatch. Only an accepted reply completes a question.
     const stmt = this.db.prepare(
-      "UPDATE events SET receipt=?,receivedBy=?,dispatch=CASE WHEN dispatch='' THEN ? ELSE dispatch END WHERE run=? AND id=? AND receipt!='processed' AND (receipt<>? OR receivedBy<>?) RETURNING sender,recipient,task",
+      `UPDATE events AS q SET receipt=?,receivedBy=?
+       WHERE run=? AND id=? AND receipt!='processed' AND (receipt<>? OR receivedBy<>?)
+       AND (?<>'processed' OR type<>'question' OR EXISTS (SELECT 1 FROM events a WHERE ${linkedReply}))
+       RETURNING sender,recipient,task`,
     )
     for (const id of ids) {
-      const row = stmt.get(state, dispatch, dispatch, run, id, state, dispatch)
+      const row = stmt.get(state, dispatch, run, id, state, dispatch, state)
       if (row)
         this.event(run, 'receipt', state === 'processed' ? '消息已处理' : '消息已投递', {
           task: String(row.task),
