@@ -7,16 +7,37 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'orche-evidence-')))
-after(() => fs.rmSync(dir, { recursive: true, force: true }))
 process.env.PLUGIN_DATA = path.join(dir, 'private')
 process.env.PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const { Engine } = await import('../src/engine.ts')
 const { executionEvidence, stagePrompt } = await import('../src/contract.ts')
 const { reviewCycle } = await import('../src/plan.ts')
 const { hash } = await import('../src/common.ts')
+const { treeBase } = await import('../src/git.ts')
+const { Store } = await import('../src/store.ts')
+const { view } = await import('../src/view.ts')
 
 const project = path.join(dir, 'project')
-const tree = path.join(dir, 'delivery')
+const treeRoot = treeBase()
+fs.mkdirSync(treeRoot, { recursive: true })
+const treeParent = fs.mkdtempSync(path.join(fs.realpathSync.native(treeRoot), 'orche-hardening-'))
+const tree = path.join(treeParent, path.basename(project))
+let treeAdded = false
+after(() => {
+  assert.equal(fs.realpathSync.native(treeParent), treeParent)
+  if (treeAdded && fs.existsSync(tree)) {
+    assert.equal(fs.realpathSync.native(tree), tree)
+    const common = git('-C', tree, 'rev-parse', '--git-common-dir')
+    assert.equal(
+      fs.realpathSync.native(path.resolve(tree, common)),
+      fs.realpathSync.native(path.join(project, '.git')),
+    )
+    assert.equal(git('-C', tree, 'status', '--porcelain'), '', '保留有未提交变动的测试工作树')
+    git('worktree', 'remove', tree)
+  }
+  if (!fs.readdirSync(treeParent).length) fs.rmdirSync(treeParent)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
 fs.mkdirSync(project)
 const git = (...args) =>
   execFileSync(
@@ -41,6 +62,7 @@ git('add', 'value.js')
 git('commit', '-qm', 'seed')
 const base = git('rev-parse', 'HEAD')
 git('worktree', 'add', '-q', '-b', 'delivery', tree, base)
+treeAdded = true
 fs.writeFileSync(path.join(tree, 'value.js'), 'export const value = 42\n')
 git('-C', tree, 'commit', '-qam', 'repair')
 const head = git('-C', tree, 'rev-parse', 'HEAD')
@@ -308,4 +330,130 @@ test('legacy configuration cannot establish an observed version, provider or ups
   delete r.dispatches[0].model
   assert.equal(evidence().cliReportedModel, null)
   assert.equal(evidence().modelMatchesApproval, null)
+})
+
+function dashboard(t) {
+  const { r, review, fix } = scenario()
+  r.plan.project = fs.mkdtempSync(path.join(dir, 'view-'))
+  r.hash = r.approved.digest = hash(JSON.stringify(r.plan))
+  r.created = r.updated = Date.now()
+  delete r.owner
+  const s = new Store(r.plan.project)
+  t.after(() => s.close())
+  return { s, r, review, fix }
+}
+
+test('任务收件箱按实际数量预览积压消息，重复查看和翻页不消费消息', (t) => {
+  const { s, r, review, fix } = dashboard(t)
+  const task = review.id
+  r.state = 'blocked'
+  r.reason = '需要答复交付条件'
+  r.blockers = ['仍需核对交付范围']
+  r.calls = 2
+  Object.assign(review, { state: 'blocked', result: { ...result('blocked'), kind: 'question' } })
+  const peer = { task: fix.id, sender: fix.id, to: task, dispatch: 'peer-send', receipt: 'saved' }
+  const user = { task, sender: 'user', to: task, receipt: 'saved' }
+  const ask = { task, sender: task, dispatch: 'ask-original', receipt: 'saved' }
+  s.create({ ...r, id: 'earlier', state: 'stopped' })
+  s.event('earlier', 'send', '其他运行的指令', user)
+  s.event('earlier', 'question', '其他运行的原问', { ...ask, to: fix.id, id: 'parent' })
+  s.create(r)
+  const input = { run: r.id, task, limit: 1 }
+  assert.match(view(s, input), /收件箱.*待处理 0 条/)
+  s.tx(() => {
+    for (let i = 1; i <= 1001; i++) {
+      s.event(r.id, 'note', `普通进度-${i}`, peer)
+      if (i === 101) s.event(r.id, 'send', '已送达的纠正', { ...user, id: 'steer-old' })
+    }
+  })
+  s.ack(r.id, ['steer-old'], 'delivered', 'receiver')
+  s.event(r.id, 'send', '最新纠正\n' + '正文'.repeat(300) + '长文结尾', { ...user, id: 'steer-new' })
+  s.event(r.id, 'question', '原问题正文', { ...ask, to: fix.id, id: 'parent' })
+  s.ack(r.id, ['parent'], 'delivered', peer.dispatch)
+  assert.ok(s.reply(r.id, '同伴答复正文', { ...peer, id: 'answer' }, true))
+  s.ack(r.id, ['answer'], 'delivered', 'review-retry')
+  s.event(r.id, 'question', '同伴提出的问题', { ...peer, id: 'incoming' })
+  s.event(r.id, 'question', '请确认交付条件', { ...ask, to: 'user', id: 'open' })
+  s.event(r.id, 'send', '其他任务的指令', { ...user, task: fix.id, to: fix.id })
+  s.event(r.id, 'send', '已处理的指令', { ...user, receipt: 'processed' })
+  const artifact = s.artifact(r.id, review, 'log', '日志\n'.repeat(4000) + '分页末尾')
+  const before = s.get(r.id)
+  const events = s.events(r.id, 0, -1)
+  const [first, second] = s.events(r.id, 0, 2, task)
+  s.db.exec('PRAGMA query_only=ON')
+  const page = view(s, { ...input, since: 0 })
+  assert.equal(view(s, { ...input, since: 0 }), page)
+  assert.ok(page.includes(`下一页 since=${first.seq}\n#${first.seq} `))
+  const next = view(s, { ...input, since: first.seq })
+  assert.ok(next.includes(`下一页 since=${second.seq}\n#${second.seq} `))
+  const end = view(s, { ...input, since: events.at(-1).seq })
+  assert.match(end, /事件 · UTC  无新事件/)
+  for (const text of [page, next, end, view(s, input)]) {
+    assert.match(text, /待处理 1005 条 · 已保存 1003 · 已投递未处理 2/)
+    assert.match(text, /关键消息 4 · 普通进度 1001 · 预览 5\/1005/)
+    assert.match(text, /最新纠正/)
+    assert.match(text, /已送达的纠正/)
+    assert.match(text, /id=steer-old\n\s+发送派工=无 · 接收派工=receiver/)
+    assert.match(text, /同伴提出的问题/)
+    assert.match(text, /id=answer  replyTo=parent/)
+    assert.match(text, /发送派工=peer-send · 接收派工=review-retry  同伴答复正文/)
+    assert.match(text, /原问 parent · 提问派工=ask-original  原问题正文/)
+    assert.match(text, /阻塞原因.*需要答复交付条件/)
+    assert.match(text, /风险.*仍需核对交付范围/)
+    assert.ok(text.includes(`/orche send ${task} <答复>`))
+    assert.match(text, /replyTo=open/)
+    assert.doesNotMatch(text, /其他运行的原问|其他运行的指令|其他任务的指令|长文结尾/)
+  }
+  assert.doesNotMatch(end, /已处理的指令/)
+  assert.equal((end.match(/普通进度-\d+/g) || []).length, 1)
+  assert.ok(end.indexOf('已送达的纠正') < end.indexOf('普通进度-1001'))
+  assert.match(view(s, { ...input, artifact, offset: 12000 }), /分页末尾$/)
+  assert.deepEqual(s.get(r.id), before)
+  assert.deepEqual(s.events(r.id, 0, -1), events)
+  assert.equal(s.hasPendingReply(r.id, task, 'parent'), true)
+  assert.deepEqual(s.questions(r.id, task).map((q) => q.id), ['open'])
+})
+
+test('驾驶舱区分批准配置、预检和 CLI 回报，已答问题不重复催答', (t) => {
+  const { s, r, review } = dashboard(t)
+  const task = review.id
+  r.state = 'blocked'
+  r.reason = '需要答复范围'
+  Object.assign(review, { state: 'blocked', result: { ...result('blocked'), kind: 'question' } })
+  r.dispatches = [
+    { id: 'legacy', task, source: '旧配置来源', version: '旧配置版本', ended: 1, usage: 0 },
+    {
+      id: 'routed',
+      task,
+      model: 'routed-model',
+      cliReportedProvider: 'reported-service',
+      preflightMatched: true,
+      ended: 2,
+      usage: 1,
+    },
+  ]
+  s.create(r)
+  s.event(r.id, 'question', '范围是否不变', {
+    task,
+    sender: task,
+    to: 'commander',
+    id: 'scope',
+    receipt: 'saved',
+  })
+  assert.ok(s.reply(r.id, '保持原范围', { sender: 'user', to: task, replyTo: 'scope' }, true))
+  const input = { run: r.id, task }
+  const detail = view(s, input)
+  assert.match(detail, /resolved-model（批准配置）/)
+  assert.match(detail, /legacy.*预检 未报告.*CLI 上报模型 未报告.*CLI 上报来源 未报告/)
+  assert.match(detail, /routed.*预检 通过.*routed-model（与批准不一致）.*上报来源 reported-service/)
+  assert.match(detail, /CLI 版本 未报告/)
+  assert.doesNotMatch(detail, /旧配置来源|旧配置版本|private\.invalid|\/orche send/)
+  assert.match(detail, /原问 scope.*范围是否不变/)
+  assert.match(detail, /下一步.*\/orche resume/)
+  s.edit(r.id, (run) => {
+    run.dispatches.push({ id: 'unknown', task, pid: -1, usage: 0 })
+  })
+  const unknown = view(s, input)
+  assert.match(unknown, /下一步.*PID 未确认/)
+  assert.doesNotMatch(unknown, /\/orche resume/)
 })
