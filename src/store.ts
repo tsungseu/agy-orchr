@@ -34,9 +34,7 @@ export function idle(r: Run) {
 }
 export function canRecover(r: Run) {
   if (r.owner && (r.owner.pid < 0 || alive(r.owner.pid))) return false
-  return !r.dispatches.some(
-    (d) => !d.ended && (d.pid === undefined || d.pid <= 0 || alive(d.pid)),
-  )
+  return !r.dispatches.some((d) => !d.ended && (d.pid === undefined || d.pid <= 0 || alive(d.pid)))
 }
 export function snapshot(r: Run) {
   return {
@@ -256,6 +254,36 @@ export class Store {
       .all(run, since, ...(task ? [task, task] : []), limit) as unknown as EventRow[]
     return tail ? rows.reverse() : rows
   }
+  inboxPreview(run: string, task: string) {
+    type PreviewRow = EventRow & {
+      total: number
+      notes: number
+      delivered: number
+      questionText: string | null
+      questionDispatch: string | null
+    }
+    // 同一条只读查询统计全部待处理项，只为预览行读取正文和有效原问。
+    const rows = this.db
+      .prepare(
+        `WITH preview AS (
+           SELECT seq, count(*) OVER () AS total, sum(type='note') OVER () AS notes,
+                  sum(receipt='delivered') OVER () AS delivered,
+                  CASE WHEN type='note' THEN 2 WHEN sender='user' THEN 0 ELSE 1 END AS priority
+             FROM events
+            WHERE run=? AND recipient=? AND receipt IN ('saved','delivered')
+            ORDER BY priority, seq DESC LIMIT 5
+         )
+         SELECT a.*, p.total, p.notes, p.delivered, q.text AS questionText, q.dispatch AS questionDispatch
+           FROM preview p JOIN events a ON a.seq=p.seq
+           LEFT JOIN events q ON q.type='question' AND ${linkedReply}
+          ORDER BY p.priority, p.seq DESC`,
+      )
+      .all(run, task) as unknown as PreviewRow[]
+    const total = rows[0]?.total ?? 0,
+      notes = rows[0]?.notes ?? 0,
+      delivered = rows[0]?.delivered ?? 0
+    return { total, notes, delivered, saved: total - delivered, critical: total - notes, rows }
+  }
   inbox(run: string, task: string, dispatch = '') {
     // New inputs take precedence over context already seen by this dispatch.
     const rows = this.db
@@ -289,9 +317,11 @@ export class Store {
   hasPendingReply(run: string, task: string, question?: string) {
     return !!this.db
       .prepare(
-        'SELECT 1 FROM events a JOIN events q ON ' + linkedReply +
+        'SELECT 1 FROM events a JOIN events q ON ' +
+          linkedReply +
           " WHERE a.run=? AND a.recipient=? AND q.type='question' AND a.receipt IN ('saved','delivered')" +
-          (question ? ' AND a.replyTo=?' : '') + ' LIMIT 1',
+          (question ? ' AND a.replyTo=?' : '') +
+          ' LIMIT 1',
       )
       .get(run, task, ...(question ? [question] : []))
   }
@@ -300,7 +330,9 @@ export class Store {
       .prepare(
         "SELECT q.* FROM events q WHERE q.run=? AND q.type='question'" +
           (task ? ' AND q.task=?' : '') +
-          ' AND NOT EXISTS (SELECT 1 FROM events a WHERE ' + linkedReply + ') ORDER BY q.seq LIMIT ?',
+          ' AND NOT EXISTS (SELECT 1 FROM events a WHERE ' +
+          linkedReply +
+          ') ORDER BY q.seq LIMIT ?',
       )
       .all(run, ...(task ? [task] : []), limit) as unknown as EventRow[]
   }
@@ -329,7 +361,8 @@ export class Store {
     const first = replyTo
       ? (this.db
           .prepare(
-            'SELECT a.* FROM events a JOIN events q ON ' + linkedReply +
+            'SELECT a.* FROM events a JOIN events q ON ' +
+              linkedReply +
               ' WHERE q.run=? AND q.id=? ORDER BY a.seq LIMIT 1',
           )
           .get(run, replyTo) as unknown as EventRow | undefined)
@@ -340,13 +373,18 @@ export class Store {
       this.ack(run, [replyTo], 'processed', dispatch || sender)
       return answer
     }
-    this.event(run, 'reply-ignored', (first ? '答复冲突' : '迟到或未关联的答复') + ' · ' + to + ' · ' + text, {
-      task,
-      dispatch,
-      sender,
-      to: 'commander',
-      replyTo,
-    })
+    this.event(
+      run,
+      'reply-ignored',
+      (first ? '答复冲突' : '迟到或未关联的答复') + ' · ' + to + ' · ' + text,
+      {
+        task,
+        dispatch,
+        sender,
+        to: 'commander',
+        replyTo,
+      },
+    )
   }
   ack(run: string, ids: string[], state: 'delivered' | 'processed', dispatch: string): void {
     if (!ids.length) return
