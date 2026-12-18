@@ -69,9 +69,14 @@ function hasRepairCommit(fix: Task | undefined) {
 function checkSignoff(r: Run) {
   const review = r.tasks.filter((t) => t.kind === 'review').at(-1)
   const fix = r.tasks.filter((t) => t.kind === 'fix').at(-1)
+  const repaired = hasRepairCommit(fix)
   assert(
-    !serious(review?.result) || (review?.round === fix?.round && hasRepairCommit(fix)),
+    !serious(review?.result) || (review?.round === fix?.round && repaired),
     '质量检查未通过，末轮独立审查仍有严重意见或要求修改，本轮没有修复提交',
+  )
+  assert(
+    !repaired || (fix?.state === 'done' && !!fix.merged && fix.merged === r.head),
+    '质量检查未通过，本轮修复提交尚未完成集成或与当前交付提交不一致',
   )
   assert(!serious(fix?.result), '质量检查未通过，修复复核仍有阻塞项')
   const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
@@ -589,7 +594,10 @@ export class Engine {
       const ref = this.store.artifact(r.id, last, 'delivery-diff', diff(r.tree!, r.plan.base))
       return this.edit((run) => {
         assert(run.state === 'running' && run.head === r.head, '签收时运行状态发生变化')
-        assert(run.dispatches.every((d) => d.ended), '仍有未结算的派工，拒绝交付')
+        assert(
+          run.dispatches.every((d) => d.ended),
+          '仍有未结算的派工，拒绝交付',
+        )
         run.touched = names
         run.state = 'delivered'
         run.finished = now()
@@ -603,7 +611,10 @@ export class Engine {
   private prepare() {
     const r = this.edit((r) => {
       assert(r.state === 'running', '当前运行不允许派工')
-      assert(r.dispatches.every((d) => d.ended), '仍有未结算的派工，请核实 PID 后恢复')
+      assert(
+        r.dispatches.every((d) => d.ended),
+        '仍有未结算的派工，请核实 PID 后恢复',
+      )
       r.clock = now()
       if (!r.tree) {
         r.tree = treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')

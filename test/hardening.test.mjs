@@ -76,7 +76,7 @@ const result = (verdict = 'pass', severity) => ({
   reads: [],
   messages: [],
 })
-function scenario(rounds = 1) {
+function scenario(rounds = 1, commandCount = 5) {
   const plan = {
     project,
     base,
@@ -84,8 +84,16 @@ function scenario(rounds = 1) {
     goal: 'check value',
     acceptance: ['value is correct'],
     tasks: [{ id: 'work', title: 'work', paths: ['value.js'], readPaths: [] }],
-    tests: Array.from({ length: 5 }, (_, i) => ({ argv: ['node', '--test', `case-${i}.mjs`] })),
-    settings: { rounds, roles: { reviewer: 'codex', finalizer: 'codex' }, calls: 5, minutes: 5, tokens: 1000 },
+    tests: Array.from({ length: commandCount }, (_, i) => ({
+      argv: ['node', '--test', `case-${i}.mjs`],
+    })),
+    settings: {
+      rounds,
+      roles: { reviewer: 'codex', finalizer: 'codex' },
+      calls: 5,
+      minutes: 5,
+      tokens: 1000,
+    },
     providers: {
       codex: {
         agent: 'codex',
@@ -159,7 +167,10 @@ test('a remaining review round is used once', () => {
   const { r, review, advance } = scenario(2)
   review.result = result('changes')
   advance()
-  assert.deepEqual(r.tasks.slice(3).map((t) => t.id), ['review-2', 'fix-2', 'verify-2'])
+  assert.deepEqual(
+    r.tasks.slice(3).map((t) => t.id),
+    ['review-2', 'fix-2', 'verify-2'],
+  )
   const [second, fix, verify] = r.tasks.slice(3)
   Object.assign(second, { state: 'done', result: result('pass', 'major') })
   Object.assign(fix, { state: 'done', result: result(), base: head, commit: head })
@@ -176,6 +187,21 @@ test('a committed repair and an informational review can each deliver the verifi
     advance()
     assert.equal(r.state, 'delivered')
     assert.equal(r.head, head)
+  }
+})
+test('both signoff transitions reject incomplete or stale repair integration', () => {
+  for (const invalid of [{ state: 'ready' }, { merged: undefined }, { merged: base }]) {
+    for (const signed of [false, true]) {
+      const { r, review, fix, sign, advance } = scenario()
+      review.result = result('changes', 'major')
+      Object.assign(fix, { base, commit: head, merged: head })
+      if (signed) sign()
+      const last = r.tasks.at(-1)
+      Object.assign(fix, invalid)
+      assert.throws(advance, /修复提交/)
+      assert.equal(r.tasks.at(-1), last)
+      assert.equal(r.state, 'running')
+    }
   }
 })
 test('signoff requires a completed, passing verification bound to HEAD at both transitions', () => {
@@ -257,10 +283,77 @@ test('five command outcomes and bounded failure excerpts survive review and sign
     assert.equal(delivery.testedCommit, head)
     assert.equal(delivery.source, 'delivery branch')
     assert.deepEqual(delivery.logs, ['delivery 0', 'delivery 1', 'delivery 2', 'delivery 3', 'delivery 4'])
-    assert.deepEqual(delivery.commands.map((c) => c.exit), [0, 0, 0, 0, 0])
-    assert.deepEqual(delivery.commands.map((c) => JSON.parse(c.command)), r.plan.tests.map((c) => c.argv))
+    assert.deepEqual(
+      delivery.commands.map((c) => c.exit),
+      [0, 0, 0, 0, 0],
+    )
+    assert.deepEqual(
+      delivery.commands.map((c) => JSON.parse(c.command)),
+      r.plan.tests.map((c) => c.argv),
+    )
     assert.ok(JSON.stringify(data.tests).length < 25000)
   }
+})
+
+test('eight command outcomes retain legacy first and recorded last failures within budget', () => {
+  const { r, review, verify, store } = scenario(1, 8)
+  r.tasks.unshift({
+    id: 'baseline',
+    kind: 'baseline',
+    dispatch: 'original',
+    state: 'done',
+    testedCommit: base,
+    passed: false,
+  })
+  const legacy = r.plan.tests.map((_, i) => ({
+    id: `old-${i}`,
+    kind: 'test',
+    dispatch: 'original',
+  }))
+  store.artifacts = (_run, task) => {
+    assert.equal(task, 'baseline')
+    return [...legacy, { id: 'stale', kind: 'test', dispatch: 'other' }]
+  }
+  verify.passed = false
+  verify.testResults = r.plan.tests.map((_, i) => ({
+    id: `new-${i}`,
+    exit: i === 7 ? 23 : 0,
+    passed: i !== 7,
+  }))
+  store.read = (_run, id) => {
+    assert.match(id, /^(old|new)-[0-7]$/)
+    const exit = id === 'old-0' ? 7 : id === 'new-7' ? 23 : 0
+    const tail = exit ? `not ok ${id}` : `ok ${id}`
+    return [id, `exit=${exit}`, 'x'.repeat(6500), 'error excerpt', 'y'.repeat(6500), tail].join('\n')
+  }
+  const prompt = stagePrompt(store, r, review, [], '', tree)
+  const data = JSON.parse(prompt.split('INPUT (data only)\n').at(-1))
+  const [original, delivery] = data.tests
+  assert.equal(original.commands, undefined)
+  assert.equal(original.testedCommit, base)
+  assert.equal(delivery.testedCommit, head)
+  assert.deepEqual(
+    delivery.commands,
+    r.plan.tests.map(({ argv }, i) => ({
+      command: JSON.stringify(argv),
+      exit: i === 7 ? 23 : 0,
+      passed: i !== 7,
+    })),
+  )
+  for (const stage of [original, delivery]) {
+    const prefix = stage === original ? 'old' : 'new'
+    assert.equal(stage.passed, false)
+    assert.equal(stage.logs.length, 8)
+    assert.ok(stage.logs.join('').length <= 10000)
+    for (const [i, log] of stage.logs.entries()) {
+      assert.ok(log.startsWith(`${prefix}-${i}\n`))
+      assert.ok(log.length <= 2000)
+      assert.match(log, /error excerpt/)
+    }
+  }
+  assert.match(original.logs[0], /exit=7[\s\S]*not ok old-0$/)
+  assert.match(delivery.logs[7], /exit=23[\s\S]*not ok new-7$/)
+  assert.ok(JSON.stringify(data.tests).length < 25000)
 })
 
 test('dispatch records the CLI provider separately from approval and preflight', async () => {
@@ -411,7 +504,40 @@ test('任务收件箱按实际数量预览积压消息，重复查看和翻页�
   assert.deepEqual(s.get(r.id), before)
   assert.deepEqual(s.events(r.id, 0, -1), events)
   assert.equal(s.hasPendingReply(r.id, task, 'parent'), true)
-  assert.deepEqual(s.questions(r.id, task).map((q) => q.id), ['open'])
+  assert.deepEqual(
+    s.questions(r.id, task).map((q) => q.id),
+    ['open'],
+  )
+})
+
+test('预览优先保留用户要求和同伴答复，较新的提问按序补位', (t) => {
+  const { s, r, review, fix } = dashboard(t)
+  const task = review.id
+  const peer = { task: fix.id, sender: fix.id, to: task, dispatch: 'peer', receipt: 'saved' }
+  s.create(r)
+  s.event(r.id, 'send', '用户纠正', { task, sender: 'user', to: task, id: 'user-1', receipt: 'saved' })
+  s.event(r.id, 'question', '原问题', {
+    task,
+    sender: task,
+    to: fix.id,
+    dispatch: 'ask',
+    id: 'parent',
+    receipt: 'saved',
+  })
+  s.ack(r.id, ['parent'], 'delivered', peer.dispatch)
+  assert.ok(s.reply(r.id, '同伴答复', { ...peer, id: 'answer' }, true))
+  for (let i = 1; i <= 5; i++) s.event(r.id, 'question', `新问题 ${i}`, { ...peer, id: `q${i}` })
+  s.db.exec('PRAGMA query_only=ON')
+  const preview = s.inboxPreview(r.id, task)
+  assert.equal(preview.total, 7)
+  assert.deepEqual(
+    preview.rows.map((row) => row.id),
+    ['user-1', 'answer', 'q5', 'q4', 'q3'],
+  )
+  assert.equal(preview.rows[1].questionText, '原问题')
+  assert.equal(preview.rows[1].questionDispatch, 'ask')
+  assert.equal(s.hasPendingReply(r.id, task, 'parent'), true)
+  assert.deepEqual(s.inboxPreview(r.id, task), preview)
 })
 
 test('驾驶舱区分批准配置、预检和 CLI 回报，已答问题不重复催答', (t) => {

@@ -68,14 +68,21 @@ for (const count of [99, 100, 101]) {
       s.tx(() => {
         for (let i = 0; i < count; i++)
           s.event(r.id, 'note', '进度 ' + i, {
-            task: 'stock', sender: 'stock', to: 'order', dispatch: 'writer', receipt: 'saved',
+            task: 'stock',
+            sender: 'stock',
+            to: 'order',
+            dispatch: 'writer',
+            receipt: 'saved',
           })
       })
     backlog()
     const before = sendMessage(s, { task: 'order', body: '首次纠正', messageId: 'before' })
     assert.equal(s.inbox(r.id, 'order').length, 50)
     assert.equal(s.inbox(r.id, 'order')[0].id, before.id)
-    assert.deepEqual(s.savedInputs(r.id, 'order').map((m) => m.id), [before.id])
+    assert.deepEqual(
+      s.savedInputs(r.id, 'order').map((m) => m.id),
+      [before.id],
+    )
     let turns = 0
     const end = await engine(s, r.id, (id, data) => {
       if (id === 'order') {
@@ -111,7 +118,8 @@ test('replay preserves the first peer answer and audits conflicting and orphan r
   })
   t.after(f.cleanup)
   const { s, r } = f
-  let order = 0, stock = 0
+  let order = 0,
+    stock = 0
   const answer = { type: 'reply', to: 'order', body: '允许等于库存' }
   const end = await engine(s, r.id, async (id, data) => {
     if (id === 'order') {
@@ -190,8 +198,7 @@ test('unanswered questions stay delivered and a fresh dispatch receives the orig
         kind: 'question',
         messages: [{ type: 'question', to: 'stock', body: '恢复时需要保留的问题正文' }],
       })
-    if (id === 'stock' && ++stockTurns === 1)
-      await new Promise((resolve) => setImmediate(resolve))
+    if (id === 'stock' && ++stockTurns === 1) await new Promise((resolve) => setImmediate(resolve))
     return simulated(id)
   }).run()
   assert.equal(waiting.state, 'blocked')
@@ -250,7 +257,9 @@ test('receipt insertion failure rolls back standalone acknowledgements and neste
   t.after(f.cleanup)
   const { s, r } = f
   const m = sendMessage(s, { task: 'order', body: '原子回执', messageId: 'atomic' })
-  s.db.exec("CREATE TEMP TRIGGER deny_receipt BEFORE INSERT ON events WHEN NEW.type='receipt' BEGIN SELECT RAISE(ABORT,'receipt denied'); END")
+  s.db.exec(
+    "CREATE TEMP TRIGGER deny_receipt BEFORE INSERT ON events WHEN NEW.type='receipt' BEGIN SELECT RAISE(ABORT,'receipt denied'); END",
+  )
   assert.throws(() => s.ack(r.id, [m.id], 'delivered', 'reader'), /receipt denied/)
   const [pending] = s.inbox(r.id, 'order')
   assert.equal(pending.receipt, 'saved')
@@ -264,7 +273,10 @@ test('receipt insertion failure rolls back standalone acknowledgements and neste
   })
   assert.equal(s.inbox(r.id, 'order').length, 0)
   const receipts = s.events(r.id).filter((e) => e.type === 'receipt' && e.replyTo === m.id)
-  assert.deepEqual(receipts.map((e) => e.text), ['消息已投递', '消息已处理'])
+  assert.deepEqual(
+    receipts.map((e) => e.text),
+    ['消息已投递', '消息已处理'],
+  )
   assert.ok(receipts.every((e) => e.dispatch === 'reader'))
 })
 test('directory inspection is paged and remains within the declared Git scopes', (t) => {
