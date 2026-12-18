@@ -63,6 +63,26 @@ function budget(r: Run, model = false) {
   )
   return Math.max(1, Math.min(model ? 20 * 60000 : 10 * 60000, remaining))
 }
+function hasRepairCommit(fix: Task | undefined) {
+  return !!fix?.base && !!fix.commit && fix.commit !== fix.base
+}
+function checkSignoff(r: Run) {
+  const review = r.tasks.filter((t) => t.kind === 'review').at(-1)
+  const fix = r.tasks.filter((t) => t.kind === 'fix').at(-1)
+  assert(
+    !serious(review?.result) || (review?.round === fix?.round && hasRepairCommit(fix)),
+    '质量检查未通过，末轮独立审查仍有严重意见或要求修改，本轮没有修复提交',
+  )
+  assert(!serious(fix?.result), '质量检查未通过，修复复核仍有阻塞项')
+  const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
+  assert(
+    verify?.state === 'done' &&
+      verify.passed === true &&
+      !!verify.testedCommit &&
+      verify.testedCommit === r.head,
+    '质量检查未通过，缺少当前交付提交的回归验证',
+  )
+}
 export class Engine {
   private pending = new Map<string, Promise<void>>()
   private processes = new Map<string, Live>()
@@ -258,8 +278,7 @@ export class Engine {
       )
       this.track(d, t, (run, _task, rec) => {
         run.calls++
-        rec.source = spec.source
-        rec.version = spec.version
+        rec.preflightMatched = true
         s.ack(
           this.id,
           mail.map((m) => m.id),
@@ -286,6 +305,7 @@ export class Engine {
         assert(res.model === spec.model, '模型与批准项不符')
         task.session = session
         rec.model = res.model
+        rec.cliReportedProvider = res.source || undefined
         rec.usage += res.usage
         run.tokens += res.usage
       })
@@ -351,24 +371,24 @@ export class Engine {
     }
     checkTree(r.plan.project, dir, base ? t.branch! : r.plan.delivery, expected)
     assert(!dirty(dir), '测试前发现未确认的工作区变动')
-    let passed = true
+    const results: NonNullable<Task['testResults']> = []
     for (const command of r.plan.tests) {
       const max = budget(this.check(t, d))
       this.note('command', '已批准 ' + JSON.stringify(command.argv), t)
       const result = await this.live(t, d, () => runTest(dir, command, max))
       const { ok, text, code } = result.data as { ok: boolean; text: string; code: number }
-      passed = passed && ok
       const ref = this.store.artifact(this.id, t, 'test', text)
+      results.push({ id: ref, exit: code, passed: ok })
       this.note('test', JSON.stringify(command.argv) + ' · exit=' + code, t, ref)
       assert(head(dir) === expected && !dirty(dir), '测试改变了工作树或提交，已暂停并保留现场')
     }
-    return passed
+    return results
   }
   private async execute(t: Task, d: Dispatch) {
     try {
       const r = this.check(t, d)
-      let output: Result | undefined, commit: string | undefined, passed: boolean | undefined
-      if (t.kind === 'test' || t.kind === 'verify' || t.kind === 'baseline') passed = await this.test(t, d)
+      let output: Result | undefined, commit: string | undefined, tests: Task['testResults']
+      if (t.kind === 'test' || t.kind === 'verify' || t.kind === 'baseline') tests = await this.test(t, d)
       else if (t.kind === 'integrate') {
         checkTree(r.plan.project, r.tree!, r.plan.delivery, r.head)
         assert(!dirty(r.tree!), '集成工作树有未审核改动')
@@ -428,9 +448,13 @@ export class Engine {
               { sender: t.id, task: t.id, dispatch: d.id, to: 'commander' },
             )
         }
+        const passed = tests?.every((test) => test.passed)
         task.passed = passed
         task.commit = commit
-        if (passed !== undefined) task.testedCommit = t.kind === 'baseline' ? r.plan.base : r.head
+        if (tests) {
+          task.testedCommit = t.kind === 'baseline' ? r.plan.base : r.head
+          task.testResults = tests
+        }
         if (commit && commit !== t.base) {
           task.diff = this.store.artifact(this.id, t, 'patch', diff(t.tree!, t.base!, commit))
           this.note('patch', '提交 ' + commit, t, task.diff)
@@ -526,14 +550,14 @@ export class Engine {
       const review = r.tasks.find((t) => t.id === 'review-' + last.round)!,
         fix = r.tasks.find((t) => t.id === 'fix-' + last.round)!
       const needReview =
-        serious(review.result) || serious(fix.result) || fix.commit !== fix.base || !last.passed
+        serious(review.result) || serious(fix.result) || hasRepairCommit(fix) || !last.passed
       if (needReview && last.round < r.plan.settings.rounds) {
         this.edit((run) => {
           reviewCycle(run, last.round + 1, last.id)
           this.note('handoff', '变更或阻塞项触发下一轮独立审查')
         })
       } else {
-        assert(last.passed && !serious(fix.result), '质量检查未通过，回归测试或修复复核仍有阻塞项')
+        checkSignoff(r)
         this.edit((run) => {
           run.tasks.push(
             stage(
@@ -554,11 +578,7 @@ export class Engine {
         last.result && !serious(last.result),
         '质量检查未通过，最终审核未批准交付 · ' + last.result?.summary,
       )
-      const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
-      assert(
-        verify?.passed && (!verify.testedCommit || verify.testedCommit === r.head),
-        '质量检查未通过，缺少当前交付提交的回归验证',
-      )
+      checkSignoff(r)
       checkTree(r.plan.project, r.tree!, r.plan.delivery, r.head)
       assert(!dirty(r.tree!), '交付前工作树发生变化')
       const names = changed(r.tree!, r.plan.base)

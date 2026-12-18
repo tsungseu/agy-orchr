@@ -84,6 +84,7 @@ export interface Task extends Job {
   session?: string
   inputClosed?: boolean
   testedCommit?: string
+  testResults?: { id: string; exit: number; passed: boolean }[]
 }
 export interface Dispatch {
   id: string
@@ -94,6 +95,9 @@ export interface Dispatch {
   retired?: boolean
   outcome?: string
   model?: string
+  preflightMatched?: boolean
+  cliReportedProvider?: string
+  // Legacy dispatches copied these two values from the approved plan.
   source?: string
   version?: string
   usage: number
