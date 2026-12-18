@@ -18,18 +18,28 @@ function single(v) {
 
 test('explicit compareBase false overrides keywords while omission keeps inference', (t) => {
   for (const value of [false, undefined]) {
-    const f = fixture((v) => {
-      single(v)
-      v.goal += ' · 原分支基线测试'
-      if (value !== undefined) v.compareBase = value
-    }, { pending: true })
+    const f = fixture(
+      (v) => {
+        single(v)
+        v.goal += ' · 原分支基线测试'
+        if (value !== undefined) v.compareBase = value
+      },
+      { pending: true },
+    )
     t.after(f.cleanup)
     const { s, r } = f
     const expected = value === undefined
     assert.equal(r.plan.compareBase, expected)
-    assert.equal(r.tasks.some((task) => task.kind === 'baseline'), expected)
-    assert.deepEqual(r.tasks.find((task) => task.id === 'order').dependsOn, [expected ? 'baseline' : 'plan'])
-    s.edit(r.id, (run) => { run.gate.expires = Date.now() - 1000 })
+    assert.equal(
+      r.tasks.some((task) => task.kind === 'baseline'),
+      expected,
+    )
+    assert.deepEqual(r.tasks.find((task) => task.id === 'order').dependsOn, [
+      expected ? 'baseline' : 'plan',
+    ])
+    s.edit(r.id, (run) => {
+      run.gate.expires = Date.now() - 1000
+    })
     assert.throws(() => control(s, 'reverify', r.id, false))
     assert.throws(() => approve(s, r), /审批/)
   }
@@ -122,7 +132,9 @@ test('unconfirmed and surviving dispatches keep stopping fenced after worker exi
     assert.throws(() => control(s, 'stop', r.id, false), /PID/)
     assert.throws(() => control(s, 'resume', r.id, false))
     assert.equal(s.get(r.id).state, 'stopping')
-    s.edit(r.id, (run) => { run.dispatches[0].pid = 199999999 })
+    s.edit(r.id, (run) => {
+      run.dispatches[0].pid = 199999999
+    })
     assert.equal(control(s, 'stop', r.id, false).state, 'stopped')
   }
 })
@@ -262,17 +274,31 @@ test('baseline failures stay separate; a denied signoff gets only one read-only 
   const renew = () => control(s, 'reverify', r.id, false)
   assert.throws(renew)
   assert.deepEqual(s.get(r.id).gate, request.gate)
-  const expired = s.edit(r.id, (v) => { v.gate.expires = Date.now() - 1000 })
+  const expired = s.edit(r.id, (v) => {
+    v.gate.expires = Date.now() - 1000
+  })
   assert.throws(() => approve(s, request), /审批/)
   assert.match(approval(expired), /reverify/)
   assert.ok(!approval(expired).includes(request.gate.code))
   for (const change of [
-    (v) => { v.gate.digest = v.hash },
-    (v) => { v.gate.supplement = false },
-    (v) => { v.approved.digest = 'invalid' },
-    (v) => { v.rechecked = Date.now() },
-    (v) => { v.tasks.filter((task) => task.kind === 'verify').at(-1).testedCommit = v.plan.base },
-    (v) => { delete v.tasks.filter((task) => task.kind === 'verify').at(-1).testedCommit },
+    (v) => {
+      v.gate.digest = v.hash
+    },
+    (v) => {
+      v.gate.supplement = false
+    },
+    (v) => {
+      v.approved.digest = 'invalid'
+    },
+    (v) => {
+      v.rechecked = Date.now()
+    },
+    (v) => {
+      v.tasks.filter((task) => task.kind === 'verify').at(-1).testedCommit = v.plan.base
+    },
+    (v) => {
+      delete v.tasks.filter((task) => task.kind === 'verify').at(-1).testedCommit
+    },
   ]) {
     s.edit(r.id, change)
     assert.throws(renew)
@@ -301,11 +327,15 @@ test('baseline failures stay separate; a denied signoff gets only one read-only 
   assert.deepEqual(renewed.approved, request.approved)
   assert.throws(() => approve(s, request), /审批/)
   assert.throws(renew)
-  assert.throws(() => consent(s, 'ORCHE OK ' + renewed.gate.code, {
-    cwd: f.project,
-    conversationId: 'child',
-    rootConversationId: 'root-user',
-  }), /主会话/)
+  assert.throws(
+    () =>
+      consent(s, 'ORCHE OK ' + renewed.gate.code, {
+        cwd: f.project,
+        conversationId: 'child',
+        rootConversationId: 'root-user',
+      }),
+    /主会话/,
+  )
   const accepted = approve(s, renewed)
   assert.ok(accepted.rechecked)
   assert.equal(accepted.tasks.length, request.tasks.length + 3)

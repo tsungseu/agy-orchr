@@ -268,7 +268,10 @@ export class Store {
         `WITH preview AS (
            SELECT seq, count(*) OVER () AS total, sum(type='note') OVER () AS notes,
                   sum(receipt='delivered') OVER () AS delivered,
-                  CASE WHEN type='note' THEN 2 WHEN sender='user' THEN 0 ELSE 1 END AS priority
+                  CASE WHEN type='note' THEN 3
+                       WHEN sender='user' THEN 0
+                       WHEN type='reply' THEN 1
+                       ELSE 2 END AS priority
              FROM events
             WHERE run=? AND recipient=? AND receipt IN ('saved','delivered')
             ORDER BY priority, seq DESC LIMIT 5

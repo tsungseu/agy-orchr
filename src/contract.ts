@@ -155,9 +155,12 @@ export function executionEvidence(store: Store, r: Run) {
       }
     })
 }
-function testLogPreview(text: string) {
-  if (text.length <= 2000) return text
-  const middle = text.slice(450, -950)
+function testLogPreview(text: string, limit: number) {
+  if (text.length <= limit) return text
+  // Reserve space for the exit code, three failure excerpts and separators.
+  const head = Math.min(450, Math.floor((limit - 600) / 3))
+  const tail = limit - 600 - head
+  const middle = text.slice(head, -tail)
   const exit = middle.match(/exit\s*[=:]\s*-?\d+/i)?.[0].slice(0, 40)
   const failures: string[] = []
   for (const line of middle.split(/\r?\n/)) {
@@ -167,19 +170,21 @@ function testLogPreview(text: string) {
     failures.push(line.slice(start, start + 150))
     if (failures.length > 3) failures.shift()
   }
-  return [text.slice(0, 450), '… [中段摘录]', exit, ...failures, '…', text.slice(-950)]
+  return [text.slice(0, head), '… [中段摘录]', exit, ...failures, '…', text.slice(-tail)]
     .filter(Boolean)
     .join('\n')
 }
 function testEvidence(store: Store, r: Run, t: Task) {
-  const results = t.testResults?.slice(0, 5)
+  const count = Math.min(8, r.plan.tests.length)
+  const results = count ? t.testResults?.slice(0, count) : []
   // Older runs only have ordered artifacts. Exclude other attempts when identified.
   const logs =
     results ??
     store
       .artifacts(r.id, t.id)
       .filter((a) => a.kind === 'test' && (!t.dispatch || !a.dispatch || a.dispatch === t.dispatch))
-      .slice(-5)
+      .slice(-count)
+  const logLimit = Math.min(2000, Math.floor(10000 / Math.max(1, logs.length)))
   return {
     task: t.id,
     source: t.kind === 'baseline' ? 'original HEAD, pre-change baseline' : 'delivery branch',
@@ -190,7 +195,7 @@ function testEvidence(store: Store, r: Run, t: Task) {
       exit,
       passed,
     })),
-    logs: logs.map(({ id }) => testLogPreview(store.read(r.id, id))),
+    logs: logs.map(({ id }) => testLogPreview(store.read(r.id, id), logLimit)),
   }
 }
 export function stagePrompt(
