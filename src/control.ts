@@ -2,12 +2,44 @@ import { spawn } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import { alive, assert, dataRoot, errorText, hash, key, now, pluginRoot, real, uid } from './common.ts'
-import { head } from './git.ts'
+import { checkTree, dirty, head, treePath } from './git.ts'
 import { stage } from './plan.ts'
 import { canRecover, frozen, isTerminal } from './store.ts'
 import { cleanData } from './policy.ts'
 import type { Store } from './store.ts'
 import type { Run, Json } from './types.ts'
+
+function recheckDigest(r: Run) {
+  frozen(r)
+  const last = r.tasks.at(-1)
+  assert(
+    !r.owner &&
+      r.dispatches.every((d) => d.ended) &&
+      r.rechecked === undefined &&
+      last?.id === 'signoff' &&
+      last.kind === 'signoff' &&
+      last.state === 'done',
+    '补验只适用于首次签收因缺少证据被拒绝的情况',
+  )
+  const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
+  assert(
+    r.head &&
+      r.tree &&
+      key(r.tree) === key(treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')) &&
+      verify?.state === 'done' &&
+      verify.passed === true &&
+      verify.testedCommit === r.head,
+    '不能补验未通过测试或已变化的提交',
+  )
+  const digest = hash(r.hash + '|' + r.head + '|recheck')
+  assert(
+    !r.gate || (r.gate.supplement === true && r.gate.digest === digest),
+    '补验提交发生变化或审批摘要不匹配',
+  )
+  checkTree(r.plan.project, r.tree, r.plan.delivery, r.head)
+  assert(!dirty(r.tree), '补验工作树有未提交变动')
+  return digest
+}
 export function consent(
   s: Store,
   utterance: string,
@@ -29,14 +61,7 @@ export function consent(
       '审批不存在、已过期或已用过',
     )
     if (r.gate.supplement) {
-      frozen(r)
-      assert(
-        !r.rechecked &&
-          r.gate.digest === hash(r.hash + '|' + r.head + '|recheck') &&
-          r.tree &&
-          head(r.tree) === r.head,
-        '补验提交发生变化',
-      )
+      recheckDigest(r)
       r.rechecked = now()
       const after = r.tasks.at(-1)!
       r.tasks.push(
@@ -67,7 +92,10 @@ export function launchWorker(s: Store, id: string) {
   const nonce = uid(20)
   s.edit(id, (r) => {
     frozen(r)
-    assert(r.state === 'running' && !r.owner, '已有执行进程或状态不允许启动')
+    assert(
+      r.state === 'running' && !r.owner && r.dispatches.every((d) => d.ended),
+      '已有执行进程、未结算派工或状态不允许启动',
+    )
     r.owner = { pid: 0, nonce, heartbeat: now() }
   })
   let failure = ''
@@ -99,10 +127,9 @@ export function launchWorker(s: Store, id: string) {
     failure = errorText(e)
   }
   s.edit(id, (r) => {
-    if (r.owner?.nonce === nonce) {
-      delete r.owner
-      r.state = 'blocked'
-      r.reason = failure
+    if (r.owner?.nonce === nonce && r.owner.pid === 0) {
+      s.event(id, 'worker-error', failure)
+      s.checkpoint(r, failure)
     }
   })
   throw new Error(failure)
@@ -152,24 +179,24 @@ export function control(s: Store, action: string, id?: string, start = true) {
       r.state = 'pausing'
       r.reason = '停止新派工，当前任务会在安全边界保存'
     } else if (action === 'reverify') {
-      frozen(r)
+      const previous = r.gate
       assert(
-        !r.owner &&
-          r.state === 'blocked' &&
-          !r.rechecked &&
-          r.tasks.at(-1)?.kind === 'signoff' &&
-          r.tasks.at(-1)?.state === 'done',
-        '补验只适用于首次签收因缺少证据被拒绝的情况',
+        (r.state === 'blocked' && !previous) ||
+          (r.state === 'pending' &&
+            previous?.supplement === true &&
+            Number.isSafeInteger(previous.expires) &&
+            previous.expires < now()),
+        '仅可申请首次补验或重新申请已过期的补验审批',
       )
-      assert(
-        r.tasks.filter((t) => t.kind === 'verify').at(-1)?.passed && r.tree && head(r.tree) === r.head,
-        '不能补验未通过测试或已变化的提交',
-      )
+      const digest = recheckDigest(r)
+      assert(head(s.project) === r.plan.base, '基线 HEAD 已发生变化，请取消旧方案后重新规划')
+      let code = uid(6).toUpperCase()
+      while (code === previous?.code) code = uid(6).toUpperCase()
       r.state = 'pending'
       r.gate = {
-        code: uid(6).toUpperCase(),
+        code,
         expires: now() + 30 * 60 * 1000,
-        digest: hash(r.hash + '|' + r.head + '|recheck'),
+        digest,
         reason: '补充基线与交付证据',
         supplement: true,
       }

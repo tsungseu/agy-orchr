@@ -33,8 +33,10 @@ export function idle(r: Run) {
   delete r.clock
 }
 export function canRecover(r: Run) {
-  if (r.owner && alive(r.owner.pid)) return false
-  return !r.dispatches.some((d) => !d.ended && (d.pid === -1 || alive(d.pid)))
+  if (r.owner && (r.owner.pid < 0 || alive(r.owner.pid))) return false
+  return !r.dispatches.some(
+    (d) => !d.ended && (d.pid === undefined || d.pid <= 0 || alive(d.pid)),
+  )
 }
 export function snapshot(r: Run) {
   return {
@@ -162,11 +164,48 @@ export class Store {
       fn(r)
     })
   }
+  checkpoint(r: Run, failure?: string) {
+    assert(this.db.isTransaction, '检查点必须与运行状态一并提交')
+    idle(r)
+    delete r.owner
+    delete r.report
+    if (r.state === 'stopping') {
+      if (canRecover(r)) {
+        r.state = 'stopped'
+        r.finished = now()
+        r.reason = '已停止，分支和证据保留'
+      } else {
+        delete r.finished
+        r.reason = '仍有派工进程存活或 PID 未确认，请核实进程后再次停止'
+      }
+    } else if (!isTerminal(r) && (failure !== undefined || r.state === 'running')) {
+      r.state = 'blocked'
+      r.reason = failure || '后台提前退出'
+    } else if (r.state === 'pausing') {
+      if (canRecover(r)) {
+        r.state = 'paused'
+        r.reason = '已在安全边界暂停，可以恢复'
+      } else {
+        r.state = 'blocked'
+        r.reason = '仍有派工进程存活或 PID 未确认，请先核实运行进程'
+      }
+    }
+    this.event(r.id, 'checkpoint', r.state + ' · ' + (r.reason || r.head || ''))
+  }
+  attachReport(r: Run, file: string) {
+    // A newer transition may have acquired a lease while the report was being written.
+    this.db
+      .prepare('UPDATE runs SET doc=? WHERE id=? AND doc=?')
+      .run(JSON.stringify({ ...r, report: file }), r.id, JSON.stringify(r))
+  }
   publish(r: Run) {
-    // Snapshots are an optimization. A locked status file must never undo a committed transition.
+    // Serialize publication separately from the committed transition. Timestamps may tie.
     try {
-      if (this.maybe()?.id === r.id)
-        atomic(path.join(this.dir, 'snapshot.json'), JSON.stringify(snapshot(r)))
+      this.tx(() => {
+        const latest = this.maybe()
+        if (latest?.id === r.id)
+          atomic(path.join(this.dir, 'snapshot.json'), JSON.stringify(snapshot(latest)))
+      })
     } catch {}
   }
   event(run: string, type: string, text: string, opts: Notice = {}) {

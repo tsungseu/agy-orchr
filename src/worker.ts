@@ -1,5 +1,5 @@
 import { assert, errorText, exactProject, now } from './common.ts'
-import { Store, frozen } from './store.ts'
+import { Store, frozen, isTerminal } from './store.ts'
 import { Engine } from './engine.ts'
 const project = exactProject(process.argv[2])
 const id = process.argv[3],
@@ -17,7 +17,7 @@ try {
   const requestStop = () => {
     try {
       store.owned(id, lease, (r) => {
-        if (r.state !== 'delivered') r.state = 'stopping'
+        if (!isTerminal(r)) r.state = 'stopping'
       })
     } catch {}
   }
@@ -27,11 +27,10 @@ try {
 } catch (e) {
   try {
     store.edit(id, (r) => {
-      if (r.owner?.nonce === lease) {
-        delete r.owner
-        if (r.state !== 'delivered') r.state = 'blocked'
-        r.reason = errorText(e)
-        store.event(id, 'worker-error', r.reason)
+      if (r.owner?.nonce === lease && [0, process.pid].includes(r.owner.pid)) {
+        const failure = errorText(e)
+        store.event(id, 'worker-error', failure)
+        store.checkpoint(r, failure)
       }
     })
   } catch {}
