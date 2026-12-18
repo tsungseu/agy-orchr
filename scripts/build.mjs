@@ -1,4 +1,6 @@
-import { build } from 'esbuild'
+// A pure Node + WebAssembly toolchain also builds from freshly extracted
+// archives on Windows systems that restrict new native executables.
+import { build } from 'esbuild-wasm'
 import { cpSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
 const outdir = 'dist/agy-orche'
 mkdirSync(outdir, { recursive: true })

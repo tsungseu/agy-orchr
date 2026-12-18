@@ -89,7 +89,7 @@ git log --graph --oneline --all -20
 
 ## 开发与验收
 
-从源码构建需要 npm 安装锁文件中的开发依赖。安装完成后，插件包可独立分发。
+从源码构建需要 npm 安装锁文件中的开发依赖。构建使用 esbuild 的 WebAssembly 版本，Windows 无需执行新下载的原生打包程序。已构建的插件不依赖这些开发包。
 
 ```powershell
 npm ci
