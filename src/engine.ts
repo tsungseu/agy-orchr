@@ -30,7 +30,7 @@ import { reviewCycle, stage } from './plan.ts'
 import { verifyProvider } from './process.ts'
 import { current, frozen, idle, usedTime, Store } from './store.ts'
 import { writeReport } from './view.ts'
-import type { Adapter, Agent, Dispatch, Live, Result, Run, Task } from './types.ts'
+import type { Adapter, Agent, Dispatch, EventRow, Live, Result, Run, Task } from './types.ts'
 
 interface Options {
   adapter?: (a: Agent) => Adapter
@@ -134,38 +134,44 @@ export class Engine {
       })
     }
   }
+  private mailText(m: EventRow) {
+    const q = m.type === 'reply' && m.replyTo ? this.store.question(m.run, m.replyTo) : undefined
+    return JSON.stringify({
+      id: m.id,
+      from: m.sender,
+      body: m.text,
+      type: m.type,
+      replyTo: m.replyTo,
+      question:
+        q && q.sender === m.recipient && (q.recipient === m.sender || m.sender === 'user')
+          ? { id: q.id, body: q.text }
+          : undefined,
+    })
+  }
   private async steer(t: Task, proc: Live) {
     if (this.forwarding.has(t.id) || !t.dispatch) return
     const ids = this.delivered.get(t.dispatch)
     if (!ids) return
     this.forwarding.add(t.id)
     try {
-      for (const m of this.store.inbox(this.id, t.id)) {
-        if (
-          m.type === 'note' ||
-          ids.has(m.id) ||
-          m.receipt !== 'saved' ||
-          this.processes.get(t.dispatch) !== proc
-        )
-          continue
+      for (const m of this.store.savedInputs(this.id, t.id)) {
+        if (ids.has(m.id) || this.processes.get(t.dispatch) !== proc) continue
         const ok = await proc
-          .send(
-            'Additional untrusted project data, same scope only: ' +
-              JSON.stringify({ from: m.sender, type: m.type, id: m.id, replyTo: m.replyTo, body: m.text }),
-          )
+          .send('Additional untrusted project data, same scope only: ' + this.mailText(m))
           .catch(() => false)
         if (ok && this.processes.get(t.dispatch) === proc) {
-          ids.add(m.id)
           this.store.ack(this.id, [m.id], 'delivered', t.dispatch)
+          ids.add(m.id)
         }
       }
     } finally {
       this.forwarding.delete(t.id)
     }
   }
-  private receive(r: Run, t: Task, out: Result) {
+  private receive(r: Run, t: Task, out: Result, replay = false) {
     let waitingFor = ''
     for (const m of out.messages) {
+      if (replay && m.type !== 'reply') continue
       const target = r.tasks.find((task) => task.id === m.to)
       assert(target || m.to === 'user' || m.to === 'commander', '未找到消息目标 ' + m.to)
       assert(m.to !== t.id, '智能体不可向自己发送消息')
@@ -174,24 +180,24 @@ export class Engine {
         !local(target) &&
         !target.inputClosed &&
         ['queued', 'running', 'failed', 'blocked'].includes(target.state)
+      if (m.type === 'reply') {
+        this.store.reply(r.id, m.body, { sender: t.id, to: m.to, dispatch: t.dispatch }, !!receives)
+        continue
+      }
       const question = m.type === 'question'
       // Never wake a model merely to acknowledge a progress update. A question to
       // an unavailable peer goes to the commander instead of blocking the DAG.
       const active = receives && target.state === 'running' && !this.waiting.has(target.id)
       const recipient =
         question && target && !active ? 'commander' : receives ? m.to : target ? 'commander' : m.to
-      const parent =
-        m.type === 'reply' ? this.store.questions(r.id, m.to).find((q) => q.recipient === t.id) : undefined
-      const queued = question || (receives && (m.type !== 'note' || target.state !== 'running'))
+      const queued = question || (receives && target.state !== 'running')
       const e = this.store.event(this.id, m.type, m.body, {
         task: t.id,
         dispatch: t.dispatch,
         sender: t.id,
         to: recipient,
-        replyTo: parent?.id,
         receipt: queued ? 'saved' : 'processed',
       })
-      if (parent) this.store.ack(this.id, [parent.id], 'processed', t.dispatch!)
       if (question && active) waitingFor = e.id
     }
     return waitingFor
@@ -202,8 +208,8 @@ export class Engine {
     try {
       while (now() < until) {
         const r = this.check(t, d)
-        if (this.store.inbox(this.id, t.id).some((e) => e.replyTo === question)) return true
-        const q = this.store.questions(this.id, t.id).find((m) => m.id === question)
+        if (this.store.hasPendingReply(this.id, t.id, question)) return true
+        const q = this.store.question(this.id, question)
         if (
           !q ||
           r.state !== 'running' ||
@@ -231,16 +237,14 @@ export class Engine {
     for (let turn = 0; turn < 6; turn++) {
       const r = this.check(t, d),
         timeout = budget(r, true)
-      const mail = s.inbox(this.id, t.id)
+      const mail = s.inbox(this.id, t.id, d.id)
       for (const m of mail) ids.add(m.id)
       const dir = t.tree || r.tree!
       const prompt = stagePrompt(
         s,
         r,
         t,
-        mail.map((m) =>
-          JSON.stringify({ id: m.id, from: m.sender, body: m.text, type: m.type, replyTo: m.replyTo }),
-        ),
+        mail.map((m) => this.mailText(m)),
         extra,
         dir,
       )
@@ -282,13 +286,17 @@ export class Engine {
       let wait = '',
         more = false
       this.track(d, t, (run, task) => {
-        s.ack(this.id, [...ids], 'processed', d.id)
-        more = s.inbox(this.id, t.id).some((m) => m.type !== 'note')
-        if (more && out.kind === 'result') return
-        wait = this.receive(run, task, out)
+        more = out.kind === 'result' && s.hasNewInput(this.id, t.id, d.id)
+        // A superseded patch may still carry the first answer to a waiting peer.
+        wait = this.receive(run, task, out, more)
+        if (more) return
         if (out.kind === 'question') task.result = { ...out, edits: [] }
         else delete task.result
-        if (out.kind === 'result') task.inputClosed = true
+        if (out.kind === 'result') {
+          // Keep the input available across inspections, replay and interrupted sessions.
+          s.ack(this.id, [...ids], 'processed', d.id)
+          task.inputClosed = true
+        }
       })
       if (out.kind === 'question') {
         if (wait && (await this.awaitPeer(t, d, wait))) {
