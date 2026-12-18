@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { existsSync as exists } from 'node:fs'
-import { assert, errorText, mkdir, now, uid } from './common.ts'
+import { alive, assert, errorText, mkdir, now, uid } from './common.ts'
 import { adapter } from './adapters.ts'
 import {
   executionEvidence,
@@ -28,7 +28,7 @@ import {
 import { runTest } from './execute.ts'
 import { reviewCycle, stage } from './plan.ts'
 import { verifyProvider } from './process.ts'
-import { current, frozen, idle, usedTime, Store } from './store.ts'
+import { current, frozen, isTerminal, usedTime, Store } from './store.ts'
 import { writeReport } from './view.ts'
 import type { Adapter, Agent, Dispatch, EventRow, Live, Result, Run, Task } from './types.ts'
 
@@ -108,30 +108,38 @@ export class Engine {
     return r
   }
   private async live(t: Task, d: Dispatch, start: () => Live) {
-    this.track(d, t, (_r, _task, rec) => {
+    this.track(d, t, (r, _task, rec) => {
+      assert(r.state !== 'stopping' && !isTerminal(r), '用户已请求停止')
       rec.pid = -1
     })
     let proc: Live | undefined
+    let settled = false
     try {
       proc = start()
       this.processes.set(d.id, proc)
       this.track(d, t, (_r, _task, rec) => {
-        rec.pid = proc?.pid
+        rec.pid = proc?.pid ?? -1
       })
       const result = await proc.result
+      settled = true
       this.check(t, d)
       return result
     } catch (e) {
       if (proc) {
         proc.cancel()
         await proc.result.catch(() => {})
+        settled = true
       }
       throw e
     } finally {
       this.processes.delete(d.id)
-      this.track(d, t, (_r, _task, rec) => {
-        delete rec.pid
-      })
+      if (!proc || settled) {
+        this.track(d, t, (_r, _task, rec) => {
+          const pid = proc?.pid
+          assert(pid === undefined || (pid > 0 && !alive(pid)), '派工进程仍存活或 PID 未确认')
+          delete rec.pid
+        })
+      }
     }
   }
   private mailText(m: EventRow) {
@@ -439,11 +447,14 @@ export class Engine {
     } catch (e) {
       this.track(d, t, (r, task, rec) => {
         const reason = errorText(e)
-        rec.ended = task.ended = now()
-        rec.outcome = r.state === 'stopping' ? 'cancelled' : 'failed'
+        // An unconfirmed process must remain visible to the recovery fence.
+        if (rec.pid === undefined) {
+          rec.ended = task.ended = now()
+          rec.outcome = r.state === 'stopping' ? 'cancelled' : 'failed'
+        }
         task.state = task.result?.kind === 'question' ? 'blocked' : 'failed'
         task.error = reason
-        if (!['stopping', 'stopped'].includes(r.state)) {
+        if (r.state !== 'stopping' && !isTerminal(r)) {
           r.state = 'blocked'
           r.reason = r.reason && r.reason !== reason ? r.reason + '\n' + reason : reason
         }
@@ -537,6 +548,7 @@ export class Engine {
           )
         })
       }
+      return undefined
     } else if (last.kind === 'signoff') {
       assert(
         last.result && !serious(last.result),
@@ -555,21 +567,23 @@ export class Engine {
         r.plan.tasks.flatMap((t) => t.paths),
       )
       const ref = this.store.artifact(r.id, last, 'delivery-diff', diff(r.tree!, r.plan.base))
-      this.edit((run) => {
-        assert(run.state === 'running', '签收时运行状态发生变化')
+      return this.edit((run) => {
+        assert(run.state === 'running' && run.head === r.head, '签收时运行状态发生变化')
+        assert(run.dispatches.every((d) => d.ended), '仍有未结算的派工，拒绝交付')
         run.touched = names
         run.state = 'delivered'
         run.finished = now()
         run.blockers = last.result!.findings.filter((f) => f.severity !== 'info').map((f) => f.detail)
-        idle(run)
         delete run.reason
         this.note('delivered', run.plan.delivery + ' · ' + run.head, last, ref)
+        this.store.checkpoint(run)
       })
     } else throw new Error('流程未能确定下一节点')
   }
   private prepare() {
     const r = this.edit((r) => {
       assert(r.state === 'running', '当前运行不允许派工')
+      assert(r.dispatches.every((d) => d.ended), '仍有未结算的派工，请核实 PID 后恢复')
       r.clock = now()
       if (!r.tree) {
         r.tree = treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')
@@ -604,6 +618,8 @@ export class Engine {
     await Promise.race([...this.pending.values(), new Promise<void>((resolve) => setTimeout(resolve, 450))])
   }
   async run() {
+    let settled: Run | undefined
+    let failure: string | undefined
     try {
       if (this.r.state === 'running') this.prepare()
       while (true) {
@@ -634,40 +650,37 @@ export class Engine {
           await this.poll()
           continue
         }
-        this.advance(r)
+        settled = this.advance(r)
+        if (settled) break
       }
     } catch (e) {
-      const msg = errorText(e)
-      for (const p of this.processes.values()) p.cancel()
-      await Promise.allSettled(this.pending.values())
-      this.edit((r) => {
-        if (!['stopping', 'delivered'].includes(r.state)) {
-          r.state = 'blocked'
-          r.reason = msg
-          this.note('blocked', msg)
+      failure = errorText(e)
+      for (const p of this.processes.values()) {
+        try {
+          p.cancel()
+        } catch (cancelError) {
+          this.note('worker-error', errorText(cancelError))
         }
-      })
+      }
+      await Promise.allSettled(this.pending.values())
     } finally {
-      if (this.r.owner?.nonce === this.lease) {
-        this.edit((r) => {
-          idle(r)
-          delete r.owner
-          if (r.state === 'stopping') {
-            r.state = 'stopped'
-            r.finished = now()
-            r.reason = '已停止，分支和证据保留'
-          }
-          if (r.state === 'pausing') {
-            r.state = 'paused'
-            r.reason = '已在安全边界暂停，可以恢复'
-          }
-          if (r.state === 'running') {
-            r.state = 'blocked'
-            r.reason = '后台提前退出'
-          }
-          this.note('checkpoint', r.state + ' · ' + (r.reason || r.head || ''))
-          r.report = writeReport(this.store, r)
+      if (!settled) {
+        settled = this.edit((r) => {
+          if (failure !== undefined && r.state !== 'stopping' && !isTerminal(r))
+            this.note('blocked', failure)
+          this.store.checkpoint(r, failure)
         })
+      }
+      try {
+        const file = writeReport(this.store, settled)
+        this.store.attachReport(settled, file)
+      } catch (e) {
+        this.store.event(
+          this.id,
+          'worker-error',
+          '报告写入失败，运行记录已保存，可用 /orche report 查看。' + errorText(e),
+          { to: 'user' },
+        )
       }
     }
     return this.r

@@ -230,8 +230,9 @@ export function propose(store: Store, input: Json, resolve: Resolver = resolvePr
     120,
   )
   const compareBase =
-    input.compareBase === true ||
-    /基线测试|原分支|修复前|复现失败|baseline test/i.test([goal, strategy, ...acceptance].join(' '))
+    typeof input.compareBase === 'boolean'
+      ? input.compareBase
+      : /基线测试|原分支|修复前|复现失败|baseline test/i.test([goal, strategy, ...acceptance].join(' '))
   const plan: Plan = {
     project,
     base: info.base,
@@ -366,8 +367,10 @@ export function approval(r: Run) {
     '目录  ' + treePath(p.treeRoot, p.project, r.id, 'delivery'),
     '各任务在同级独立工作树执行。外部 CLI 使用自身账户或自定义服务，测试可执行项目代码。仅批准可信仓库。',
     '摘要  ' + r.hash,
-    r.gate
-      ? '单独发送以下一行确认，截止 ' + fmtTime(r.gate.expires) + '\nORCHE OK ' + r.gate.code
-      : '此确认已关闭',
+    r.gate?.supplement && r.gate.expires < now()
+      ? '补验确认已过期，请用 /orche reverify 重新申请。'
+      : r.gate
+        ? '单独发送以下一行确认，截止 ' + fmtTime(r.gate.expires) + '\nORCHE OK ' + r.gate.code
+        : '此确认已关闭',
   ].join('\n')
 }
