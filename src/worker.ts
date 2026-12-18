@@ -1,0 +1,41 @@
+import { assert, errorText, exactProject, now } from './common.ts'
+import { Store, frozen } from './store.ts'
+import { Engine } from './engine.ts'
+const project = exactProject(process.argv[2])
+const id = process.argv[3],
+  lease = process.env.ORCHE_LEASE
+assert(lease && /^[a-f0-9]{40}$/.test(lease), '缺少有效的后台执行租约')
+delete process.env.ORCHE_LEASE
+const store = new Store(project)
+try {
+  store.edit(id, (r) => {
+    frozen(r)
+    assert(r.owner?.nonce === lease && [0, process.pid].includes(r.owner.pid), '无效租约')
+    r.owner.pid = process.pid
+    r.owner.heartbeat = now()
+  })
+  const requestStop = () => {
+    try {
+      store.owned(id, lease, (r) => {
+        if (r.state !== 'delivered') r.state = 'stopping'
+      })
+    } catch {}
+  }
+  process.once('SIGTERM', requestStop)
+  process.once('SIGINT', requestStop)
+  await new Engine(store, id, lease).run()
+} catch (e) {
+  try {
+    store.edit(id, (r) => {
+      if (r.owner?.nonce === lease) {
+        delete r.owner
+        if (r.state !== 'delivered') r.state = 'blocked'
+        r.reason = errorText(e)
+        store.event(id, 'worker-error', r.reason)
+      }
+    })
+  } catch {}
+  process.exitCode = 1
+} finally {
+  store.close()
+}

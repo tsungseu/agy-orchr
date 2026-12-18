@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "orche": {
+      "command": "node",
+      "cwd": "${PLUGIN_DATA}",
+      "args": [
+        "--disable-warning=ExperimentalWarning",
+        "${PLUGIN_ROOT}/runtime/mcp.mjs"
+      ],
+      "tools": {
+        "orche_view": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

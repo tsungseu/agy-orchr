@@ -1,0 +1,27 @@
+{
+  "name": "agy-orche",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Goal-driven, local multi-CLI orchestration for Antigravity",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "npm run build && node scripts/package.mjs",
+    "check": "tsc --noEmit",
+    "format": "prettier --write \"src/*.ts\" \"scripts/*.mjs\" \"test/*.mjs\"",
+    "format:check": "prettier --check \"src/*.ts\" \"scripts/*.mjs\" \"test/*.mjs\"",
+    "test": "npm run build && node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.mjs",
+    "validate": "agy plugin validate --strict dist/agy-orche",
+    "accept": "node --disable-warning=ExperimentalWarning scripts/accept.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "esbuild": "0.25.12",
+    "fflate": "0.8.2",
+    "prettier": "3.6.2",
+    "typescript": "5.9.3"
+  }
+}

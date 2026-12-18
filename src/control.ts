@@ -1,0 +1,244 @@
+import { spawn } from 'node:child_process'
+import path from 'node:path'
+import fs from 'node:fs'
+import { alive, assert, dataRoot, errorText, hash, key, now, pluginRoot, real, uid } from './common.ts'
+import { head } from './git.ts'
+import { stage } from './plan.ts'
+import { canRecover, frozen, isTerminal } from './store.ts'
+import { cleanData } from './policy.ts'
+import type { Store } from './store.ts'
+import type { Run, Json } from './types.ts'
+export function consent(
+  s: Store,
+  utterance: string,
+  context: { cwd: string; conversationId: string; rootConversationId: string },
+) {
+  assert(
+    key(real(context.cwd)) === key(s.project) &&
+      context.conversationId &&
+      context.conversationId === context.rootConversationId,
+    '必须在项目主会话批准',
+  )
+  const code = /^ORCHE OK ([0-9A-F]{12})$/.exec(utterance.trim())?.[1]
+  assert(code, '确认必须是单独的一行 ORCHE OK 加批准码')
+  const old = s.get()
+  assert(head(s.project) === old.plan.base, '基线 HEAD 已发生变化，请取消旧方案后重新规划')
+  return s.edit(old.id, (r) => {
+    assert(
+      r.state === 'pending' && r.gate && r.gate.code === code && r.gate.expires >= now(),
+      '审批不存在、已过期或已用过',
+    )
+    if (r.gate.supplement) {
+      frozen(r)
+      assert(
+        !r.rechecked &&
+          r.gate.digest === hash(r.hash + '|' + r.head + '|recheck') &&
+          r.tree &&
+          head(r.tree) === r.head,
+        '补验提交发生变化',
+      )
+      r.rechecked = now()
+      const after = r.tasks.at(-1)!
+      r.tasks.push(
+        stage(r, 'recheck-base', 'baseline', '补充原始提交的隔离验证', 'codex', [after.id]),
+        stage(r, 'recheck-final', 'verify', '交付提交的再次验证', 'codex', ['recheck-base'], after.round),
+        stage(
+          r,
+          'signoff-retry',
+          'signoff',
+          '补充证据后重新签收',
+          r.plan.settings.roles.finalizer,
+          ['recheck-final'],
+          after.round,
+        ),
+      )
+    } else {
+      assert(!r.approved && r.gate.digest === r.hash, '首次审批已使用或摘要不匹配')
+      r.approved = { at: now(), digest: r.hash, by: hash(context.conversationId).slice(0, 18) }
+    }
+    delete r.gate
+    delete r.reason
+    r.state = 'running'
+    r.started ??= now()
+    s.event(r.id, 'approved', '用户已确认冻结的方案 ' + r.hash.slice(0, 16), { sender: 'user' })
+  })
+}
+export function launchWorker(s: Store, id: string) {
+  const nonce = uid(20)
+  s.edit(id, (r) => {
+    frozen(r)
+    assert(r.state === 'running' && !r.owner, '已有执行进程或状态不允许启动')
+    r.owner = { pid: 0, nonce, heartbeat: now() }
+  })
+  let failure = ''
+  try {
+    const file = path.join(pluginRoot, 'runtime', 'worker.mjs')
+    assert(fs.existsSync(file), '后台组件缺失，请重新安装插件')
+    const cp = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', file, s.project, id], {
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore',
+      shell: false,
+      cwd: pluginRoot,
+      env: {
+        ...process.env,
+        PLUGIN_ROOT: pluginRoot,
+        PLUGIN_DATA: dataRoot,
+        ORCHE_LEASE: nonce,
+        ORCHE_WORKER: '1',
+      },
+    })
+    cp.once('error', () => {})
+    assert(cp.pid, '后台进程创建失败')
+    s.edit(id, (r) => {
+      if (r.owner?.nonce === nonce) r.owner.pid = cp.pid!
+    })
+    cp.unref()
+    return cp.pid
+  } catch (e) {
+    failure = errorText(e)
+  }
+  s.edit(id, (r) => {
+    if (r.owner?.nonce === nonce) {
+      delete r.owner
+      r.state = 'blocked'
+      r.reason = failure
+    }
+  })
+  throw new Error(failure)
+}
+function recover(s: Store, r: Run) {
+  assert(canRecover(r), '仍有派工进程存活或 PID 未确认，拒绝重复执行。请先检查运行进程。')
+  if (r.owner?.pid === 0) assert(now() - r.owner.heartbeat > 20000, '正在建立后台进程')
+  if (r.clock) r.elapsed += Math.max(0, (r.owner?.heartbeat || now()) - r.clock)
+  delete r.clock
+  delete r.owner
+  for (const d of r.dispatches) {
+    if (!d.ended) {
+      d.retired = true
+      d.ended = now()
+      d.outcome = 'lost'
+    }
+  }
+  for (const t of r.tasks) {
+    if (['running', 'failed', 'blocked'].includes(t.state)) {
+      t.state = 'queued'
+      delete t.error
+      delete t.ended
+      delete t.dispatch
+      delete t.inputClosed
+      if (t.session) delete t.session
+    }
+  }
+  s.event(r.id, 'recovery', '已核实没有存活的旧派工，使用已保存的任务和提交恢复')
+}
+export function control(s: Store, action: string, id?: string, start = true) {
+  const old = s.get(id)
+  const r = s.edit(old.id, (r) => {
+    assert(!isTerminal(r), '已结束，不能再次执行')
+    if (action === 'stop') {
+      delete r.gate
+      if (r.owner && (alive(r.owner.pid) || (!r.owner.pid && now() - r.owner.heartbeat < 20000)))
+        r.state = 'stopping'
+      else {
+        assert(canRecover(r), '后台已失联，仍有子进程或未知 PID。保留现场，不报告为已停止。')
+        recover(s, r)
+        r.state = 'stopped'
+        r.finished = now()
+        r.reason = '用户已停止，分支及证据保留'
+      }
+    } else if (action === 'pause') {
+      assert(r.state === 'running', '只能暂停运行中的任务')
+      r.state = 'pausing'
+      r.reason = '停止新派工，当前任务会在安全边界保存'
+    } else if (action === 'reverify') {
+      frozen(r)
+      assert(
+        !r.owner &&
+          r.state === 'blocked' &&
+          !r.rechecked &&
+          r.tasks.at(-1)?.kind === 'signoff' &&
+          r.tasks.at(-1)?.state === 'done',
+        '补验只适用于首次签收因缺少证据被拒绝的情况',
+      )
+      assert(
+        r.tasks.filter((t) => t.kind === 'verify').at(-1)?.passed && r.tree && head(r.tree) === r.head,
+        '不能补验未通过测试或已变化的提交',
+      )
+      r.state = 'pending'
+      r.gate = {
+        code: uid(6).toUpperCase(),
+        expires: now() + 30 * 60 * 1000,
+        digest: hash(r.hash + '|' + r.head + '|recheck'),
+        reason: '补充基线与交付证据',
+        supplement: true,
+      }
+    } else if (action === 'resume') {
+      frozen(r)
+      assert(['paused', 'blocked', 'running', 'pausing'].includes(r.state), '当前状态无法恢复')
+      assert(!r.owner || !alive(r.owner.pid), '后台仍在运行，请等待当前任务到达安全边界')
+      if (r.reason?.startsWith('质量检查未通过') || r.reason?.startsWith('预算已用尽'))
+        throw new Error('验收未通过或超出已批准预算。请停止并重新规划。')
+      for (const t of r.tasks.filter((t) => t.result?.kind === 'question' && t.state === 'blocked')) {
+        assert(
+          !s.questions(r.id, t.id).length && s.inbox(r.id, t.id).some((m) => m.type === 'reply'),
+          '请先用 /orche send ' + t.id + ' 回复待处理问题',
+        )
+      }
+      recover(s, r)
+      r.state = 'running'
+      delete r.reason
+    } else throw new Error('仅支持 pause / resume / stop / reverify')
+    s.event(r.id, 'control', action, { sender: 'user', to: 'engine' })
+  })
+  if (start && action === 'resume') launchWorker(s, r.id)
+  return s.get(r.id)
+}
+export function sendMessage(s: Store, input: Json) {
+  const text = cleanData(input.body, '消息', 3200),
+    task = cleanData(input.task, '任务编号', 28)
+  const id = input.messageId ? cleanData(input.messageId, 'messageId', 72) : uid()
+  assert(/^[A-Za-z0-9_-]+$/.test(id), '消息编号格式错误')
+  return s.tx(() => {
+    const r = s.get(input.run)
+    const existing = s.db.prepare('SELECT * FROM events WHERE run=? AND id=?').get(r.id, id)
+    if (existing) {
+      assert(
+        existing.sender === 'user' &&
+          existing.recipient === task &&
+          existing.text === text &&
+          (!input.replyTo || existing.replyTo === input.replyTo),
+        'messageId 重复且内容不同',
+      )
+      return existing
+    }
+    assert(r.approved && !isTerminal(r) && r.state !== 'stopping', '此运行尚未批准或已结束')
+    const t = r.tasks.find((t) => t.id === task)
+    assert(
+      t && !['plan', 'integrate', 'verify', 'test', 'baseline'].includes(t.kind),
+      '请选择有效的智能体任务编号',
+    )
+    assert(
+      ['queued', 'running', 'blocked', 'failed'].includes(t.state) &&
+        !(t.state === 'running' && t.inputClosed),
+      '目标任务已结束输入，请将补充要求发往后续任务',
+    )
+    const pending = s.questions(r.id, t.id)
+    const q = input.replyTo
+      ? pending.find((m) => m.id === input.replyTo)
+      : pending.length === 1
+        ? pending[0]
+        : undefined
+    assert(!input.replyTo || q, '问题编号不在当前任务或已经答复')
+    if (q) s.ack(r.id, [q.id], 'processed', 'user')
+    return s.event(r.id, q ? 'reply' : 'send', text, {
+      sender: 'user',
+      to: t.id,
+      task: t.id,
+      dispatch: t.dispatch,
+      id,
+      replyTo: q?.id,
+      receipt: 'saved',
+    })
+  })
+}

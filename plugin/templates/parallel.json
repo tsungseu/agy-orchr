@@ -1,0 +1,9 @@
+{
+  "id": "parallel",
+  "name": "模块并行与集成验证",
+  "implementation": "auto",
+  "review": "agy",
+  "final": "codex",
+  "maxWriters": 2,
+  "maxRounds": 2
+}

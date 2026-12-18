@@ -1,0 +1,9 @@
+{
+  "id": "auto",
+  "name": "按目标自动组队",
+  "implementation": "auto",
+  "review": "agy",
+  "final": "codex",
+  "maxWriters": 2,
+  "maxRounds": 2
+}

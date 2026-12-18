@@ -1,0 +1,9 @@
+{
+  "id": "cross-review",
+  "name": "跨模型审查",
+  "implementation": "codex",
+  "review": "agy",
+  "final": "codex",
+  "maxWriters": 1,
+  "maxRounds": 2
+}

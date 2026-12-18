@@ -1,0 +1,11 @@
+{
+  "agy-orche": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning ./runtime/hook.mjs",
+        "timeout": 6
+      }
+    ]
+  }
+}

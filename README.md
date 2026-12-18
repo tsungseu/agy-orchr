@@ -1,0 +1,118 @@
+# Agy Orche
+
+让 Antigravity CLI 负责拆解开发目标，按任务调用 Codex CLI 和 Claude Code。代码在独立 Git 工作树中修改，新的审查会话依据真实差异和测试证据复核，最终产出本地交付分支。
+
+Agy Orche 0.1.0 是面向可信本地 Git 仓库的原生 agy 插件。日常操作都在 agy 内完成。运行时使用 Node.js 24 自带的 SQLite，无需数据库服务、常驻守护进程或另一套命令行。
+
+## 第一次使用
+
+需要 Node.js 24、Git、已登录的 agy 和要参与的 CLI。默认交叉审查使用 agy 与 Codex。仅在选择 Claude Code 时才需要它。模型名称、服务源和认证取决于本机账户。
+
+1. 解压 `agy-orche.zip`。进入能看到 `agy-orche/plugin.json` 的上一级目录。已在此设备安装过的用户可直接到第 3 步。
+2. 在终端中验证并安装。直接安装已解压的文件夹。
+
+```powershell
+agy plugin validate --strict ./agy-orche
+agy plugin install ./agy-orche
+agy plugin list --json
+```
+
+3. 在一个有初始提交的可信 Git 仓库根目录新开 `agy`。输入 `/orche doctor` 查看实际路径、CLI 版本、模型目录、登录检查和自定义服务。用 `/model` 选择主会话模型，例如 `gemini-4-neon-xhigh`。已打开的旧会话需要重新加载插件。
+4. 提交目标。下面以支持 `node --test` 的项目为例，把测试命令和文件范围换成项目实际使用的值。
+
+```text
+/orche 使用 cross-review 模板。全面审查订单模块并制定方案，
+让 Codex 负责实施，新的 Gemini 会话复审遗漏的边界，
+由 Codex 复核、修复、补测试并最终签收。
+实施前保存失败基线，唯一测试命令为 node --test。
+保留原工作区，只交付本地分支。
+```
+
+5. 核对方案。确认项目路径、提交、CLI、实际模型、服务、读写范围、任务依赖、测试命令和预算均符合预期。在同一项目的 agy 主会话中，**单独发送**审批单最后一行 `ORCHE OK <本次12位批准码>`，不要带斜杠、引号或其他文字。批准码 30 分钟内有效，只能使用一次。方案不合适时先 `/orche stop`，再提交新目标。
+6. 用 `/orche-view` 看后台进度。只有看到 **已交付**、本地分支、提交 SHA 和最新通过的验证记录，才算交付完成。用 `/orche report` 读取完整报告。
+
+> **确认前请注意**
+>
+> Claude Code 的执行程序和上游模型可以属于不同供应商。自定义网关会在审批单中标明。CLI 报告的模型名可与批准的模型比较，网关内部的真实路由无法由本插件独立证明。若项目限定模型或要求数据留在特定服务，不匹配就取消方案。模型推理会把必要的代码上下文发送给各 CLI 所用的服务。
+
+## 操作速查
+
+| 在 agy 中输入 | 结果 |
+| --- | --- |
+| `/orche <目标>` | 当前 `/model` 负责规划，返回待确认方案 |
+| `/orche doctor` | 检查环境与连接，不发起工作模型推理 |
+| `/orche team` | 查看项目角色、模型、并发和历史数据 |
+| `/orche team 把开发角色设为 codex，审查角色设为 agy` | 更新后续方案的配置 |
+| `/orche-view` | 最近一次运行、依赖、待答复问题、用量和证据 |
+| `/orche-view order` | 指定任务的详细状态、派工、消息与补丁编号 |
+| `/orche-view 列出本项目运行` | 查看最近的运行编号 |
+| `/orche-view 查看运行 <运行ID> 从事件 30 以后的记录` | 增量回放 |
+| `/orche-view 查看证据 <证据ID>` | 读取补丁、测试和签收记录，可指定 offset 翻页 |
+| `/orche send order 保持现有 API 兼容` | 向未结束输入的任务补充要求 |
+| `/orche pause` | 停止新派工，让在途任务到达安全边界 |
+| `/orche resume` | 核实旧进程已退出，再从检查点继续 |
+| `/orche stop` | 撤销未确认方案，或请求后台结束本次任务与子进程 |
+| `/orche reverify` | 对因缺少证据而拒绝的首次签收申请一次补验，需要单独确认 |
+| `/orche report` | 读取运行报告、提交、风险、命令及带摘要的证据索引 |
+| `/orche statusline enable` | 显式启用轻量状态栏，已有自定义命令时保留原状 |
+| `/orche statusline disable` | 在配置未被其他人修改时还原用户原设置 |
+
+只有 `/orche` 和 `/orche-view` 是新增的原生技能入口，其余是由技能理解的子操作，可以用自然语言描述。原有 `/model`、`/agents`、`/tasks` 不受影响。技能调用会使用当前 agy 会话的正常额度。状态栏只读取本地快照，刷新频率由宿主决定。
+
+## 三种分工方式
+
+| 模板 | 适合场景 | 关键行为 |
+| --- | --- | --- |
+| `cross-review` | 一条主线的跨模型交叉审查 | 每次一名写入者，独立复审，最多两轮修复与验证 |
+| `parallel` | 接口、前端、测试等可分离任务 | 依赖和范围允许时并行实施，写入重叠自动串行 |
+| `auto` | 仅有目标，想让主会话自行拆解 | 默认模板。依次考虑用户点名、项目角色、专长与历史记录 |
+
+```text
+/orche 使用 parallel 模板。接口目录交给 Codex，
+前端目录交给 Claude Code，接口变更后再做联调测试。
+新 Gemini 会话独立审查，Codex 负责签收。先给我完整审批单。
+```
+
+执行器不能自行申请更宽的目录或新增命令。默认同时最多四个智能体、两名写入者。用户可用 `/orche team` 修改后续方案。某个已选模型、CLI 版本或服务来源改变时，运行会停下并说明原因。
+
+## 交付与工作区
+
+每次使用已提交的 HEAD 作为基线。未提交和未跟踪的内容保留在原目录。写入任务各有一个 `orche/<运行ID>/<任务ID>` 分支，集成和最终测试在 `orche/<运行ID>/delivery` 完成。报告显示实际工作树路径。交付分支通常已被交付工作树检出，在该目录直接检查即可。
+
+```powershell
+git branch --list "orche/*"
+git worktree list
+git log --graph --oneline --all -20
+```
+
+不会自动推送、改动主分支、创建 PR 或清理分支。若原工作区有未提交的业务变更，需要纳入本次交付时，请先自行形成希望使用的基线提交。
+
+## 开发与验收
+
+从源码构建需要 npm 安装锁文件中的开发依赖。安装完成后，插件包可独立分发。
+
+```powershell
+npm ci
+npm run check
+npm run format:check
+npm test
+npm run validate
+npm run package
+agy plugin install ./dist/agy-orche
+```
+
+`npm test` 使用本地模拟协议、真实 Git、SQLite、子进程及示例测试，不请求供应商推理。`npm run accept` 会创建一个带两项预期失败的独立结算示例。加入 `--live` 才会发起付费或消耗额度的规划请求，实施仍等待用户确认。
+
+```powershell
+npm run accept
+npm run accept -- --live --cross-review
+npm run accept -- --live
+npm run accept -- --verify "<脚本输出的示例仓库绝对路径>"
+```
+
+- [配置与权限](docs/configuration.md) 包含角色、预算、审批、命令白名单和服务边界。
+- [运行机制](docs/architecture.md) 介绍协议、消息、Git 隔离、持久化和恢复。
+- [故障排查](docs/troubleshooting.md) 说明冲突、停机、额度、安装与卸载处理。
+- [验收方法](docs/verification.md) 说明如何复现实测，区分真实推理与离线测试。
+
+设计参考 [Orca 编排文档](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/cli/orchestration.mdx)。插件形态遵循 [Antigravity 插件机制](https://antigravity.google/docs/build-plugins/)，适配器使用 [agy Headless](https://antigravity.google/docs/cli/headless/)、[Codex App Server](https://developers.openai.com/codex/app-server/) 和 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference)。

@@ -1,0 +1,19 @@
+{
+  "name": "agy-orche",
+  "logo": "assets/logo.svg",
+  "displayName": "Agy Orche",
+  "version": "0.1.0",
+  "description": "在 Antigravity 中编排 Gemini、Codex 和 Claude，隔离开发、交叉审查并交付本地分支。",
+  "keywords": [
+    "orchestration",
+    "codex",
+    "claude",
+    "git",
+    "review"
+  ],
+  "suggestedPrompts": [
+    "/orche doctor",
+    "/orche-view",
+    "/orche 分析当前项目并提出经测试的修复方案"
+  ]
+}
