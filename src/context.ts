@@ -178,8 +178,11 @@ export function contextPages(dir: string, reads: Read[], base?: string) {
 export function scopedDiff(dir: string, base: string, scope: string[], defects: string[] = []) {
   const paths = scope.length ? changed(dir, base).filter((p) => allowed(p, scope)) : []
   if (!paths.length) return { paths, text: '' }
-  const sections = diff(dir, base, 'HEAD', scope).split(/\n(?=diff --git )/)
-  assert(sections.length === paths.length, '差异与文件清单不一致，无法安全分页')
+  const sections = diff(dir, base, 'HEAD', paths).split(/\n(?=diff --git )/)
+  assert(
+    sections.length === paths.length && sections.every((s) => s.startsWith('diff --git ')),
+    '差异与文件清单不一致，无法安全分页',
+  )
   const priority = new Set(defects)
   const files = paths
     .map((path, i) => {

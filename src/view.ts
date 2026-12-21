@@ -48,7 +48,8 @@ function hardBudget(r: Run) {
   if (r.budget?.stop?.kind === 'hard') return r.budget.stop.dimension
   if (!r.budget && /^\s*预算已用尽/m.test(r.reason ?? '')) return '旧记录'
   const { calls, tokens, minutes } = r.plan.settings
-  if ([calls, tokens, minutes, r.calls, r.tokens, r.elapsed].every(Number.isFinite)) return exhausted(r)
+  if ([calls, tokens, minutes, r.calls, r.tokens, r.elapsed].every(Number.isFinite))
+    return exhausted(r, !isTerminal(r))
 }
 function budgetLines(r: Run) {
   const b = budgetUsage(r)

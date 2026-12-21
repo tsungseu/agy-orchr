@@ -40,7 +40,7 @@ export function budgetUsage(r: Run) {
 // Keep offsets stable when masking a code in an older artifact.
 export function hideCodes(r: Run, text: string) {
   for (const gate of [r.gate, ...(r.gates ?? [])]) {
-    if (gate && /^[0-9A-F]{12}$/.test(gate.code))
+    if (gate && /^[0-9A-F]{12}$/i.test(gate.code))
       text = text.replace(new RegExp(gate.code, 'gi'), '·'.repeat(12))
   }
   return text
@@ -285,11 +285,11 @@ export class Store {
   }
   private logText(run: string, text: string) {
     const clean = scrub(text)
-    return /[0-9A-F]{12}/.test(clean) ? hideCodes(this.get(run), clean) : clean
+    return /[0-9A-F]{12}/i.test(clean) ? hideCodes(this.get(run), clean) : clean
   }
   event(run: string, type: string, text: string, opts: Notice = {}) {
     const id = opts.id ?? uid()
-    if (opts.id && /[0-9A-F]{12}/.test(id))
+    if (opts.id && /[0-9A-F]{12}/i.test(id))
       assert(hideCodes(this.get(run), id) === id, '消息编号不能包含确认码')
     const clean = clip(this.logText(run, text), 4800)
     const a = [

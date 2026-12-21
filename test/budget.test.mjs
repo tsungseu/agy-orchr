@@ -120,7 +120,7 @@ test('预算视图使用结构化软停与事前信号，状态栏只显示脱�
   const { view } = await import('../src/view.ts')
   const { statusText } = await import('../src/line.ts')
   const { s, r, project } = configured(t, { calls: 20, minutes: 10 })
-  const run = s.edit(r.id, (v) => {
+  const edited = s.edit(r.id, (v) => {
     v.calls = 14
     v.tokens = 2364068
     v.elapsed = 540000
@@ -129,11 +129,21 @@ test('预算视图使用结构化软停与事前信号，状态栏只显示脱�
       { id: 'latest', task: 'order', started: 3, ended: 4, usage: 216016 },
     )
     budgetWarnings(v)
-    assert.equal(admit(v, v.tasks.find((x) => x.id === 'order')), undefined)
+    assert.equal(
+      admit(
+        v,
+        v.tasks.find((x) => x.id === 'order'),
+      ),
+      undefined,
+    )
     v.reason = '另有待核实事项'
   })
-  assert.equal(run.budget.stop.dimension, 'tokens')
+  assert.equal(edited.budget.stop.dimension, 'tokens')
   s.db.exec('PRAGMA query_only=ON')
+  assert.equal(s.db.prepare('PRAGMA query_only').get().query_only, 1)
+  const run = s.get()
+  assert.deepEqual(run, JSON.parse(JSON.stringify(edited)))
+  assert.equal(run.budget.stop.dimension, 'tokens')
   const text = view(s)
   assert.match(text, /calls 70%.*tokens 90%.*minutes 90%/)
   assert.match(text, /35,932 tokens/)
@@ -147,6 +157,30 @@ test('预算视图使用结构化软停与事前信号，状态栏只显示脱�
   assert.doesNotMatch(JSON.stringify(snap), /216016|2364068|forecast|leaseTag|digest/)
   assert.match(statusText({ cwd: project }), /调用 70%.*实报 98%.*时长 90%.*软停.*待决门 0/)
   assert.deepEqual(s.get(), run)
+})
+
+test('终态用满最后一次合法调用不误报硬停，已记录的硬停仍可见', async (t) => {
+  const { view, report } = await import('../src/view.ts')
+  const { s, r } = configured(t, { calls: 1 })
+  for (const state of ['blocked', 'delivered', 'stopped']) {
+    const run = s.edit(r.id, (v) => {
+      v.calls = 1
+      v.state = state
+      v.head = v.plan.base
+    })
+    for (const text of [view(s), report(s, run)]) {
+      assert.match(text, /1\/1 回合（100%）/)
+      if (state === 'blocked') assert.match(text, /预算状态\s+硬上限 calls/)
+      else {
+        assert.match(text, /预算状态\s+未记录预算停派/)
+        assert.doesNotMatch(text, /硬上限 calls/)
+      }
+    }
+  }
+  const hard = s.edit(r.id, (v) => {
+    v.budget = { stop: { kind: 'hard', dimension: 'calls', at: Date.now(), reason: '预算已用尽' } }
+  })
+  assert.match(report(s, hard), /预算状态\s+硬上限 calls/)
 })
 
 test('历史覆盖全部模型阶段，每代理每运行只累计一次审查轮数，路由仍用开发成败', async () => {
@@ -289,7 +323,10 @@ test('historical turn four stops before dispatching a predicted 216016 against 3
   assert.equal(end.clock, undefined)
   assert.equal(end.owner, undefined)
   assert.ok(end.dispatches.at(-1).turns[0].ended)
-  assert.equal(f.s.artifacts(end.id).some((a) => a.kind === 'patch'), false)
+  assert.equal(
+    f.s.artifacts(end.id).some((a) => a.kind === 'patch'),
+    false,
+  )
   f.s.edit(end.id, (r) => {
     r.reason = '另一条并发错误'
   })
