@@ -57,6 +57,9 @@ function recheckDigest(r: Run) {
   assert(!dirty(r.tree), '补验工作树有未提交变动')
   return digest
 }
+function confirmationCode(input: string) {
+  return /^ORCHE OK ([0-9A-F]{12})$/.exec(input.trim())?.[1]
+}
 export function consent(
   s: Store,
   utterance: string,
@@ -68,7 +71,7 @@ export function consent(
       context.conversationId === context.rootConversationId,
     '必须在项目主会话批准',
   )
-  const code = /^ORCHE OK ([0-9A-F]{12})$/.exec(utterance.trim())?.[1]
+  const code = confirmationCode(utterance)
   assert(code, '确认必须是单独的一行 ORCHE OK 加批准码')
   const old = s.get()
   assert(head(s.project) === old.plan.base, '基线 HEAD 已发生变化，请取消旧方案后重新规划')
@@ -221,8 +224,12 @@ export function decisionInput(payload: Json) {
       payload.message?.role,
       payload.inputSource,
     ].some((v) => v !== undefined && v !== 'user')
-  )
+  ) {
+    // The hook checks ORCHE OK after this parser returns, including string coercion.
+    const input = String(payload.lastUserInput || '')
+    assert(!confirmationCode(input), '方案及补验确认必须来自项目根会话用户')
     return
+  }
   const match = /^ORCHE DECIDE ([0-9A-F]{12}) ([a-z][a-z0-9-]{0,23})$/.exec(payload.lastUserInput)
   if (match && match[0] === payload.lastUserInput) return { code: match[1], option: match[2] }
 }

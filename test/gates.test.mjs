@@ -355,6 +355,35 @@ test('exit-boundary release is re-read before the old worker parks', async (t) =
   assert.equal(end.gates[0].status, 'approved')
 })
 
+test('方案与补验确认拒绝非用户来源和强制转换的输入，不消费待批门', (t) => {
+  const f = fixture(undefined, { pending: true })
+  t.after(f.cleanup)
+  const { s, r } = f
+  const input = { ...payload(f, r.gate), lastUserInput: 'ORCHE OK ' + r.gate.code }
+  const before = s.get()
+  const events = s.events(r.id, 0, -1)
+  assert.equal(decisionInput(input), undefined)
+  for (const diff of [
+    { role: 'assistant' },
+    { sender: 'model' },
+    { message: { role: 'assistant' } },
+    { inputSource: 'mcp' },
+    { worker: true },
+    { isSubagent: true },
+    { isSynthetic: true },
+    { isUser: false },
+    { conversationId: ' ', rootConversationId: ' ' },
+    { lastUserInput: [input.lastUserInput] },
+  ]) {
+    assert.throws(() => decisionInput({ ...input, ...diff }), /根会话用户/)
+  }
+  const response = JSON.stringify(hook({ ...input, isSynthetic: true }))
+  assert.match(response, /根会话用户/)
+  assert.ok(!response.includes(r.gate.code))
+  assert.deepEqual(s.get(), before)
+  assert.deepEqual(s.events(r.id, 0, -1), events)
+})
+
 test('strict PreInvocation is the only decision channel and a manual pause is preserved', async (t) => {
   const f = await paused(t)
   const { s, r } = f
