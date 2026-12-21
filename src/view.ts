@@ -1,9 +1,11 @@
 import { alive, assert, atomic, clip, duration, fmtTime, num, now, scrub } from './common.ts'
 import path from 'node:path'
-import { canRecover, isTerminal, usedTime } from './store.ts'
+import { budgetUsage, canRecover, dispatchUsage, hideCodes, isTerminal, usedTime } from './store.ts'
 import type { Store } from './store.ts'
 import type { Dispatch, Run, Json, Task, EventRow } from './types.ts'
 import { approval } from './plan.ts'
+import { exhausted, forecast } from './budget.ts'
+import { isPendingGate } from './gates.ts'
 
 const states: Record<string, string> = {
   pending: '待批准',
@@ -40,18 +42,193 @@ function providerLabel(value?: string) {
   const source = scrub(value?.trim() || '未报告')
   return source.replace(/\S+:\/\/\S+/g, '（连接地址已隐藏）').replace(/\s+/g, ' ')
 }
+const count = (n: number) => n.toLocaleString('en-US')
+const percentage = (n: number | null) => (n === null ? '未知' : n + '%')
+function hardBudget(r: Run) {
+  if (r.budget?.stop?.kind === 'hard') return r.budget.stop.dimension
+  if (!r.budget && /^\s*预算已用尽/m.test(r.reason ?? '')) return '旧记录'
+  const { calls, tokens, minutes } = r.plan.settings
+  if ([calls, tokens, minutes, r.calls, r.tokens, r.elapsed].every(Number.isFinite)) return exhausted(r)
+}
+function budgetLines(r: Run) {
+  const b = budgetUsage(r)
+  const turns = r.dispatches.flatMap((d) => d.turns ?? [])
+  const known = turns.filter((v) => v.reported != null).length
+  const fields = [
+    ['input', '输入'],
+    ['output', '输出'],
+    ['cached', '缓存'],
+    ['cacheRead', '缓存读'],
+    ['cacheCreation', '缓存创建'],
+    ['reasoning', '推理'],
+  ] as const
+  const parts = fields.map(([key, label]) => {
+    const values = turns.flatMap((v) => {
+      const value = v.reported?.[key]
+      return value == null ? [] : [value]
+    })
+    if (!values.length) return label + ' 未报告'
+    const coverage = values.length < r.calls ? `（${values.length} 轮）` : ''
+    return label + ' ' + count(values.reduce((sum, v) => sum + v, 0)) + coverage
+  })
+  const warnings = (r.budget?.warned ?? [])
+    .filter((v) => /^(calls|tokens|minutes):(70|90)$/.test(v))
+    .map((v) => v.replace(':', ' ') + '%')
+  const stop = r.budget?.stop
+  const hard = hardBudget(r)
+  const state = hard
+    ? `硬上限 ${hard}，不能新增模型调用`
+    : stop?.kind === 'soft'
+      ? `预算软停 ${stop.dimension} · ${stop.task ?? '未记录'}`
+      : r.budget?.permit
+        ? '已同意原上限内单次放行，仍须通过准入'
+        : '未记录预算停派'
+  const tokens = b.reported === null ? '未报告' : count(b.reported)
+  const lines = [
+    `预算  ${r.calls}/${b.calls} 回合（${percentage(b.percent.calls)}） · ` +
+      `运行 ${duration(b.elapsed)}/${b.minutes} 分钟（${percentage(b.percent.minutes)}）`,
+    `CLI 报告用量（非账单）  ${tokens} / ${count(b.tokens)} tokens（${percentage(b.percent.tokens)}）` +
+      ` · 有逐轮实报 ${known}/${r.calls} · 仅累计已报告部分`,
+    '  分项 tokens（可能重叠）  ' + parts.join(' · '),
+    '  预算预警记录  ' + (warnings.join(' · ') || (r.budget?.warned ? '暂无' : '未记录')),
+    '  预算状态  ' + state,
+  ]
+  if (b.reported !== null)
+    lines.push('  按实报计算的余量  ' + count(b.tokens - b.reported) + ' tokens，未扣预留')
+  const active = turns.filter((v) => v.ended === undefined)
+  const outstanding = active.reduce(
+    (sum, v) => sum + Math.max(0, v.estimate - (v.reported?.total ?? 0)),
+    0,
+  )
+  const models = r.tasks.filter((t) => t.kind !== 'plan' && !localKinds.includes(t.kind))
+  const candidate =
+    models.find((t) => t.id === (stop?.task ?? r.budget?.permit?.task)) ??
+    models.find((t) => t.state === 'running' || t.state === 'queued')
+  const estimate =
+    stop?.forecast ??
+    (candidate && !isTerminal(r) && (r.budget || turns.length) ? forecast(r, candidate) : undefined)
+  lines.push(
+    '引擎估算  当前在途预留 ' +
+      (turns.length || r.budget ? `${active.length} 回合 · ${count(outstanding)} tokens` : '未记录'),
+  )
+  if (estimate) {
+    const label = stop?.forecast ? '软停时' : `按 ${candidate?.id} 预览，未计新提示`
+    lines.push(
+      `  ${label} · 前轮信号 ${estimate.previousTokens == null ? '未记录' : count(estimate.previousTokens)}` +
+        ` · 下一轮 ${count(estimate.nextTokens)} tokens / ${duration(estimate.nextMs)}`,
+      `  在途预留 ${count(estimate.inFlightTokens)} tokens / ${duration(estimate.inFlightMs)}` +
+        ` · 尾部预留 ${estimate.tailCalls} 回合 / ${count(estimate.tailTokens)} tokens / ${duration(estimate.tailMs)}`,
+    )
+  } else lines.push('  下一轮与尾部预留  未记录或无待发回合')
+  return lines
+}
+function contextLines(r: Run, task?: string) {
+  const lines = [
+    '上下文 · UTF-8 字节，不含协议封装',
+    '  压缩前候选未记录。原量以同派工最近全量提示加当轮追加为基准，节省估算仅反映重复发送差值。',
+  ]
+  const bytes = (n?: number) => (n === undefined ? '未记录' : count(n) + ' B')
+  for (const d of r.dispatches) {
+    if (task && d.task !== task) continue
+    const t = r.tasks.find((v) => v.id === d.task)
+    if (!t || t.kind === 'plan' || localKinds.includes(t.kind)) continue
+    lines.push(`  ${d.task} · 派工 ${d.id}`)
+    if (!d.turns?.length) {
+      lines.push('    模式、原量、实发、节省字节、省略清单与保真标记均未记录')
+      continue
+    }
+    let full: number | undefined
+    const modes = new Set<string>()
+    for (const v of d.turns) {
+      const mode = v.contextMode
+      if (mode !== 'delta') full = mode === 'full' ? v.promptBytes : undefined
+      const extra = v.steerBytes ?? 0
+      const sent = v.promptBytes === undefined ? undefined : v.promptBytes + extra
+      const original = full === undefined || sent === undefined ? undefined : full + extra
+      const saved = original === undefined || sent === undefined ? undefined : original - sent
+      const label = mode === 'full' ? 'full 全量' : mode === 'delta' ? 'delta 增量' : '模式未记录'
+      lines.push(
+        `    回合 ${v.call} · ${label} · 原量估算 ${bytes(original)} · 实发 ${bytes(sent)}` +
+          ` · 节省估算 ${bytes(saved)} · 提示 ${bytes(v.promptBytes)} · 已确认追加 ${bytes(v.steerBytes)}`,
+        `      引擎估算 输入 ${v.estimatedInputTokens ?? '未记录'} tokens · 准入预留 ${v.estimate} tokens` +
+          ` ｜ CLI 实报 ${v.reported?.total ?? '未报告'} tokens`,
+      )
+      if (mode) modes.add(mode)
+    }
+    if (modes.has('full')) {
+      const omitted =
+        t.kind === 'review'
+          ? '开发方案、前置结论、执行身份明细'
+          : t.kind === 'dev'
+            ? '测试日志正文'
+            : '开发方案、前置任务摘要'
+      lines.push(`    full 省略清单（协议） ${omitted} · 保真标记 目标、验收与范围随全量发送`)
+    }
+    if (modes.has('delta'))
+      lines.push(
+        '    delta 省略清单（协议） 目标、验收、文件、既有证据及已投递邮件和 note',
+        '    保真标记 同派工续会话，保留权限边界，传递新邮件和补读内容',
+      )
+    if (!modes.size) lines.push('    省略清单与保真标记未记录')
+    else lines.push('    逐文件截断和补读完成情况未记录，不能据此认定证据已全部读取。')
+  }
+  if (lines.length === 2) lines.push('  暂无模型派工记录')
+  return lines
+}
+function gateLines(s: Store, r: Run, task?: string, interactive = false) {
+  const gates = (r.gates ?? []).filter((g) => !task || g.task === task || g.kind === 'budget')
+  if (!gates.length) return []
+  const safe = (value: string) => hideCodes(r, scrub(value).replace(/\s+/g, ' '))
+  const lines = ['人工决策 · 任务门仅冻结目标及下游，运行级预算门暂停新调用']
+  const settled = { approved: '已同意', rejected: '已拒绝', cancelled: '已取消', expired: '已过期' }
+  for (const g of gates) {
+    const kind = g.kind === 'budget' ? '运行级预算软停门' : '任务决策门'
+    const label = `${kind} · ${safe(g.task)} · 第 ${g.attempt} 次派工`
+    if (g.status !== 'pending') {
+      const when = g.settled ? ' · ' + fmtTime(g.settled) : ''
+      const selected = g.choice ? ' · 首选 ' + safe(g.choice) : ''
+      lines.push(`  已结算 · ${label} · ${settled[g.status]}${selected}${when}`)
+      continue
+    }
+    if (!isPendingGate(r, g)) {
+      const reason = g.expires <= now() ? '已过期（只读判定）' : '绑定失效或暂不可用'
+      lines.push(`  ${label} · ${reason}，请核对门控记录`)
+      continue
+    }
+    const locked = !!(hardBudget(r) || r.qualityBlocked)
+    const options = g.options.filter((o) => !locked || o.id === 'reject')
+    lines.push(
+      `  待决 · ${label} · ${safe(g.question)} · 截止 ${fmtTime(g.expires)}`,
+      '  冻结选项  ' + options.map((o) => safe(o.id + ' · ' + o.label)).join(' / '),
+    )
+    if (interactive && options.length) {
+      lines.push('  仅限原项目根会话用户单独发送以下任一行，普通答复无效。')
+      for (const option of options) lines.push(`ORCHE DECIDE ${g.code} ${option.id}`)
+    }
+  }
+  lines.push('  同选重放保留首次决策，钩子返回回执，不另计次数。冲突选择拒收。')
+  const audit = s.decisionHistory(r.id, task)
+  if (audit.length) {
+    lines.push('  冲突、拒收与重放记录（最近 5 条）')
+    for (const e of audit)
+      lines.push(`    #${e.seq} ${fmtTime(e.time)} ${safe(e.task || '运行')} ${e.type} ${safe(e.text)}`)
+  }
+  return lines
+}
 function dispatchInfo(r: Run, t: Task, d: Dispatch) {
   const outcome = d.outcome || (d.ended ? '已结束' : '未结算')
-  const line = `${d.id} · ${outcome} · ${d.usage} tokens`
+  const line = `${d.id} · ${outcome}`
   if (localKinds.includes(t.kind)) return line + ' · 本地执行'
+  const usage = dispatchUsage(d)
   const approved = r.approved?.digest === r.hash ? r.plan.providers[t.agent]?.model : undefined
   let match = ''
   if (approved && d.model) match = d.model === approved ? '（与批准一致）' : '（与批准不一致）'
   const checked = d.preflightMatched
-  const preflight = checked === undefined ? '未报告' : checked ? '通过' : '未通过'
+  const preflight = checked == null ? '未报告' : checked ? '通过' : '未通过'
   const provider = providerLabel(d.cliReportedProvider)
   return (
-    `${line} · 预检 ${preflight} · CLI 上报模型 ${d.model || '未报告'}${match}` +
+    `${line} · CLI 实报 ${usage ?? '未报告'} tokens · 预检 ${preflight}` +
+    ` · CLI 上报模型 ${d.model || '未报告'}${match}` +
     ` · CLI 上报来源 ${provider} · CLI 版本 未报告`
   )
 }
@@ -66,7 +243,7 @@ function testSummary(s: Store, r: Run, t: Task) {
     .filter((x) => x.kind === 'test')
     .map((a) => {
       const content = s.read(r.id, a.id)
-      const exit = content.match(/^exit=(-?\d+)/m)?.[1] ?? '?'
+      const exit = t.testResults?.find((result) => result.id === a.id)?.exit ?? '未记录'
       const totals = content.match(/^(?:[ℹ#]\s*)?(?:tests|pass|fail|cancelled|skipped|todo) \d+\s*$/gm)
       const summary = totals?.map((x) => x.trim().replace(/^[ℹ#]\s*/, '')).join(' · ')
       return (
@@ -160,6 +337,15 @@ function nextStep(s: Store, r: Run) {
   if (r.owner && r.owner.pid > 0 && alive(r.owner.pid))
     return '后台仍在运行，用 /orche-view 跟进进度和待答问题。'
   if (!canRecover(r)) return '仍有派工进程存活或 PID 未确认，请先核实进程，避免重复派工。'
+  if (hardBudget(r)) return '预算已到硬上限，请核对实报，用 /orche stop 停止后重新规划。'
+  if (r.budget?.stop?.kind === 'soft')
+    return r.gates?.some((g) => g.kind === 'budget' && isPendingGate(r, g))
+      ? '预算软停，请在根会话选择原上限内单次放行或停止。普通恢复不能放行。'
+      : '预算软停且没有有效运行门，请核对进程并停止后重新规划。'
+  if (r.gates?.some((g) => g.status === 'expired' || g.status === 'rejected' || (g.status === 'pending' && g.expires <= now())))
+    return '决策已拒绝或过期，请用 /orche stop 停止后重新规划。'
+  if (r.gates?.some((g) => g.status === 'pending'))
+    return '请用 /orche-view 核对待决门。末门同意后目标任务才可重排，暂停状态仍需人工恢复。'
   if (r.state === 'running' || r.state === 'pausing')
     return r.owner
       ? '后台进程已离开，请核实旧派工后用 /orche resume 继续。'
@@ -179,22 +365,27 @@ function nextStep(s: Store, r: Run) {
     verify.testedCommit === r.head
   )
     return '若仅缺少证据且提交未变，用 /orche reverify 申请一次补验。实际缺陷需重新规划。'
-  if (r.reason?.startsWith('质量检查未通过') || r.reason?.startsWith('预算已用尽'))
-    return '请核对失败证据或预算，用 /orche stop 停止后重新规划。'
+  if (r.qualityBlocked || (!r.budget && /^\s*质量检查未通过/m.test(r.reason ?? '')))
+    return '请核对失败证据，用 /orche stop 停止后重新规划。'
   for (const t of r.tasks) {
     if (t.state !== 'blocked' || t.result?.kind !== 'question') continue
-    const question = s.questions(r.id, t.id, 1)[0]
-    if (question) return `用 /orche send ${t.id} <答复> 回复问题 ${question.id}，逐项答复后再恢复。`
+    const questions = s.questions(r.id, t.id, 2)
+    if (questions.length)
+      return (
+        `用 /orche send ${t.id} <答复> 回复问题 ${questions[0].id}（replyTo=${questions[0].id}）。` +
+        (questions.length > 1 ? '有多个待答问题，请逐项指定 replyTo 后再恢复。' : '答复后再恢复。')
+      )
     if (!s.hasPendingReply(r.id, t.id)) return `未找到 ${t.id} 的有效待处理答复，请核对问答记录。`
   }
   return '核对原因、待处理消息和旧派工后，可用 /orche resume 继续。'
 }
 export function view(s: Store, input: Json = {}) {
-  if (input.list) return s.all(40).map(headline).join('\n') || '本项目暂无运行。'
+  if (input.list)
+    return s.all(40).map((r) => hideCodes(r, scrub(headline(r)))).join('\n') || '本项目暂无运行。'
   const r = s.maybe(input.run)
   if (!r) return '本项目没有找到运行，使用 /orche 加目标开始。'
   if (input.artifact) {
-    const b = s.read(r.id, String(input.artifact)),
+    const b = hideCodes(r, s.read(r.id, String(input.artifact))),
       offset = num(input.offset ?? 0, 0, b.length, 'offset')
     return (
       '@' +
@@ -209,7 +400,8 @@ export function view(s: Store, input: Json = {}) {
       b.slice(offset, offset + 12000)
     )
   }
-  if (r.state === 'pending' && !input.task && input.since === undefined) return approval(r)
+  const interactive = input.since === undefined && (!input.run || s.maybe()?.id === r.id)
+  if (r.state === 'pending' && !input.task && interactive) return approval(r)
   const tasks = r.tasks.filter((t) => !input.task || t.id === input.task)
   assert(tasks.length, '任务不存在')
   const ev = s.events(
@@ -219,20 +411,13 @@ export function view(s: Store, input: Json = {}) {
     input.task,
     input.since === undefined,
   )
-  const lines = [
+  const header = [
     'AGY ORCHE    ' + headline(r),
     '工作区  ' + r.plan.project + '   更新 ' + fmtTime(r.updated),
-    '预算  ' +
-      r.calls +
-      '/' +
-      r.plan.settings.calls +
-      ' 回合  ·  ' +
-      r.tokens.toLocaleString('en-US') +
-      ' / ' +
-      r.plan.settings.tokens.toLocaleString('en-US') +
-      ' tokens（CLI 已报告）',
+    ...budgetLines(r),
     '交付  ' + r.plan.delivery + '  ' + (r.head || '') + (r.stats ? '  ' + r.stats : ''),
   ]
+  const lines: string[] = []
   if (r.tree) lines.push('工作树  ' + r.tree)
   if (r.report) lines.push('报告  ' + r.report)
   if (r.state === 'blocked') {
@@ -332,7 +517,13 @@ export function view(s: Store, input: Json = {}) {
       '证据 · 可传 artifact 查看',
       ...refs.map((a) => '@' + a.id + '  ' + a.task + '  ' + a.kind + '  ' + a.bytes + ' B'),
     )
-  return lines.join('\n')
+  return [
+    hideCodes(r, scrub(header.join('\n'))),
+    ...gateLines(s, r, input.task, interactive),
+    hideCodes(r, scrub(lines.join('\n'))),
+    '',
+    hideCodes(r, scrub(contextLines(r, input.task).join('\n'))),
+  ].join('\n')
 }
 function plain(text: string) {
   return scrub(text)
@@ -350,16 +541,15 @@ export function report(s: Store, r: Run) {
     '- 基线 ' + r.plan.base,
     '- 本地分支 ' + r.plan.delivery,
     '- 当前提交 ' + (r.head || '尚未生成'),
-    '- 变更 ' +
-      (r.stats || '暂无') +
-      ' · ' +
-      duration(usedTime(r)) +
-      ' · ' +
-      r.calls +
-      ' 模型回合 · ' +
-      r.tokens +
-      ' 已报告 tokens',
+    '- 变更 ' + (r.stats || '暂无') + ' · ' + duration(usedTime(r)) + ' · ' + r.calls + ' 模型回合',
+    ...budgetLines(r).map((v) => '- ' + plain(v)),
     '- 用量仅统计返回用量的工作会话。主会话、失败请求和供应商最终账单可能不同。',
+    '',
+    '## 上下文与人工决策',
+    '',
+    ...contextLines(r).map((v) => '- ' + plain(v)),
+    ...gateLines(s, r).map((v) => '- ' + plain(v)),
+    '',
     '- 方案摘要 SHA-256 ' + r.hash,
     '- 确认 ' + (r.approved ? fmtTime(r.approved.at) : '等待确认'),
     '',
@@ -481,7 +671,7 @@ export function report(s: Store, r: Run) {
   )
   for (const a of s.artifacts(r.id))
     lines.push('- ' + a.id + ' · ' + a.task + ' · ' + a.kind + ' · SHA-256 ' + a.sha)
-  return lines.join('\n') + '\n'
+  return hideCodes(r, lines.join('\n')) + '\n'
 }
 export function writeReport(s: Store, r: Run) {
   const file = path.join(s.dir, r.id + '-report.md')

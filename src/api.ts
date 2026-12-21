@@ -194,7 +194,12 @@ export async function invoke(name: string, input: Json) {
     if (Object.hasOwn(input, name)) assert(typeof input[name] === 'boolean', name + ' 必须是布尔值')
   const dir = nearest(exactProject(input.project))
   if (name === 'orche_statusline') return statusConfig(input.action)
-  const s = new Store(dir)
+  const reading = name === 'orche_view' || name === 'orche_report'
+  const s = reading ? Store.reader(dir) : new Store(dir)
+  if (!s) {
+    assert(name === 'orche_view', '未找到运行记录。请用 /orche 加开发目标开始。')
+    return input.list ? '本项目暂无运行。' : '本项目没有找到运行，使用 /orche 加目标开始。'
+  }
   try {
     switch (name) {
       case 'orche_doctor':

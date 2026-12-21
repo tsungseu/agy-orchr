@@ -64,6 +64,103 @@ async function paused(t, count = 1) {
   return f
 }
 
+test('普通审批与补验过期时只读隐藏确认码，报告及时间线不提供授权语', async (t) => {
+  const { view, report } = await import('../src/view.ts')
+  const { approval } = await import('../src/plan.ts')
+  const { readFileSync } = await import('node:fs')
+  const f = fixture(undefined, { pending: true })
+  t.after(f.cleanup)
+  const { s, r } = f
+  const code = r.gate.code
+  assert.ok(view(s).includes('ORCHE OK ' + code))
+  assert.match(view(s), /在途预留.*尾部预留.*软停/)
+  assert.ok(!report(s, s.get()).includes(code))
+  assert.ok(!view(s, { since: 0 }).includes(code))
+  const invalid = structuredClone(r)
+  invalid.gate.digest = 'wrong'
+  assert.ok(!approval(invalid).includes(code))
+  const stale = s.edit(r.id, (run) => {
+    run.gate.expires = Date.now() - 30000
+  })
+  const file = path.join(s.dir, 'snapshot.json')
+  const snap = readFileSync(file)
+  s.db.exec('PRAGMA query_only=ON')
+  assert.match(view(s), /方案确认已过期/)
+  assert.ok(!view(s).includes(code))
+  const supplement = structuredClone(stale)
+  supplement.gate.supplement = true
+  assert.match(approval(supplement), /补验确认已过期/)
+  assert.ok(!approval(supplement).includes(code))
+  assert.deepEqual(s.get(), stale)
+  assert.deepEqual(readFileSync(file), snap)
+  assert.ok(!snap.toString().includes(code))
+})
+
+test('任务门仅在有效待办展示单行选择，首决、冲突和内存过期均可核对', async (t) => {
+  const { view, report } = await import('../src/view.ts')
+  const { statusText } = await import('../src/line.ts')
+  const { readFileSync } = await import('node:fs')
+  const f = await paused(t, 2)
+  const { s, r, project } = f
+  const [first, second] = s.get().gates
+  const file = path.join(s.dir, 'snapshot.json')
+  const dashboard = view(s, { task: 'order' })
+  assert.match(dashboard, /待决.*任务决策门.*截止/)
+  assert.match(dashboard, /冻结选项.*minimal.*readable.*reject/)
+  assert.ok(dashboard.split('\n').includes(payload(f, first).lastUserInput))
+  assert.match(statusText({ cwd: project }), /待决门 2/)
+  for (const gate of [first, second]) {
+    assert.ok(!view(s, { since: 0 }).includes(gate.code))
+    assert.ok(!view(s, { task: 'stock' }).includes(gate.code))
+    assert.ok(!report(s, s.get()).includes(gate.code))
+    assert.ok(!readFileSync(file, 'utf8').includes(gate.code))
+  }
+  s.event(r.id, 'control', '引用 ' + second.code)
+  assert.ok(!JSON.stringify(s.events(r.id, 0, -1)).includes(second.code))
+  choose(f, first)
+  assert.equal(choose(f, first).replay, true)
+  assert.throws(() => choose(f, first, 'readable'), /冲突/)
+  const partial = view(s, { task: 'order', limit: 1 })
+  assert.match(partial, /已结算.*minimal/)
+  assert.match(partial, /决策冲突，已保留首次选择/)
+  assert.ok(!partial.includes(first.code))
+  assert.ok(partial.includes(second.code))
+  const stale = s.edit(r.id, (run) => {
+    run.gates[1].expires = Date.now() - 1
+    run.reason = '旧记录引用 ' + second.code
+  })
+  const events = s.events(r.id, 0, -1)
+  const before = readFileSync(file)
+  s.db.exec('PRAGMA query_only=ON')
+  assert.equal(stale.gates[1].status, 'pending')
+  assert.match(view(s), /已过期（只读判定）/)
+  assert.ok(!view(s).includes(second.code))
+  assert.ok(!report(s, s.get()).includes(second.code))
+  assert.equal(JSON.parse(before).pendingGates, 0)
+  assert.deepEqual(s.get(), stale)
+  assert.deepEqual(s.events(r.id, 0, -1), events)
+  assert.deepEqual(readFileSync(file), before)
+})
+
+test('运行级软停门只显示绑定的一次放行和停止，持久化内容不含确认码', async (t) => {
+  const { view, report } = await import('../src/view.ts')
+  const { readFileSync } = await import('node:fs')
+  const f = setup(t, { writers: 2, calls: 4 })
+  const { s, r } = f
+  const waiting = await engine(s, r.id).run()
+  const gate = waiting.gates.find((g) => g.kind === 'budget')
+  const live = view(s)
+  assert.match(live, /运行级预算软停门/)
+  assert.deepEqual(
+    live.split('\n').filter((line) => line.startsWith('ORCHE DECIDE ')),
+    ['once', 'reject'].map((option) => payload(f, gate, option).lastUserInput),
+  )
+  assert.ok(!report(s, waiting).includes(gate.code))
+  assert.ok(!readFileSync(path.join(s.dir, 'snapshot.json'), 'utf8').includes(gate.code))
+  assert.ok(!JSON.stringify(s.events(r.id, 0, -1)).includes(gate.code))
+  assert.ok(!view(s, { since: 0 }).includes(gate.code))
+})
+
 test('seven keys, fixed data choices, no approval message or MCP tool', async (t) => {
   const f = setup(t)
   const target = task(f.s.get())

@@ -65,6 +65,114 @@ function history(f, tokens, calls) {
   })
 }
 
+test('旧运行和旧快照在只读连接下兼容，多问逐项提示且不写库', async (t) => {
+  const { Store } = await import('../src/store.ts')
+  const { view, report } = await import('../src/view.ts')
+  const { statusText } = await import('../src/line.ts')
+  const { invoke } = await import('../src/api.ts')
+  const { s, r, project } = configured(t)
+  s.edit(r.id, (run) => {
+    delete run.budget
+    delete run.gates
+    delete run.gateWait
+    delete run.qualityBlocked
+    run.calls = 1
+    run.state = 'blocked'
+    run.dispatches.push({ id: 'legacy', task: 'order', started: 1, ended: 2, usage: 0 })
+    const order = run.tasks.find((v) => v.id === 'order')
+    order.state = 'blocked'
+    order.result = out({ kind: 'question', verdict: 'blocked' })
+  })
+  for (const id of ['q1', 'q2'])
+    s.event(r.id, 'question', id, { id, task: 'order', sender: 'order', to: 'user', receipt: 'saved' })
+  const file = path.join(s.dir, 'snapshot.json')
+  const db = path.join(s.dir, 'orche.sqlite')
+  const old = JSON.parse(fs.readFileSync(file, 'utf8'))
+  for (const key of ['budgetPercent', 'pendingGates', 'budgetStop', 'gatesUntil']) delete old[key]
+  fs.writeFileSync(file, JSON.stringify(old))
+  const before = [fs.readFileSync(db), fs.readFileSync(file)]
+  const doc = s.get()
+  const events = s.events(r.id, 0, -1)
+  s.db.exec('PRAGMA query_only=ON')
+  const reader = Store.reader(project)
+  assert.ok(reader)
+  try {
+    assert.equal(reader.db.prepare('PRAGMA query_only').get().query_only, 1)
+    const detail = view(reader, { task: 'order' })
+    assert.match(detail, /下一步.*replyTo=q1.*多个待答问题/)
+    assert.match(detail, /replyTo=q2/)
+    assert.match(detail, /CLI 报告用量（非账单）.*未报告/)
+    assert.match(detail, /节省字节、省略清单与保真标记均未记录/)
+    assert.equal(view(reader, { since: 0 }), view(s, { since: 0 }))
+    assert.equal(await invoke('orche_view', { project }), view(s))
+    assert.equal(await invoke('orche_report', { project }), report(s, doc))
+    assert.match(statusText({ cwd: project }), /Orche.*待处理/)
+    assert.doesNotMatch(statusText({ cwd: project }), /预算|待决门|undefined|NaN/)
+    assert.deepEqual(s.get(), doc)
+    assert.deepEqual(s.events(r.id, 0, -1), events)
+    assert.deepEqual([fs.readFileSync(db), fs.readFileSync(file)], before)
+  } finally {
+    reader.close()
+  }
+})
+
+test('预算视图使用结构化软停与事前信号，状态栏只显示脱敏占比', async (t) => {
+  const { view } = await import('../src/view.ts')
+  const { statusText } = await import('../src/line.ts')
+  const { s, r, project } = configured(t, { calls: 20, minutes: 10 })
+  const run = s.edit(r.id, (v) => {
+    v.calls = 14
+    v.tokens = 2364068
+    v.elapsed = 540000
+    v.dispatches.push(
+      { id: 'previous', task: 'stock', started: 1, ended: 2, usage: 2148052 },
+      { id: 'latest', task: 'order', started: 3, ended: 4, usage: 216016 },
+    )
+    budgetWarnings(v)
+    assert.equal(admit(v, v.tasks.find((x) => x.id === 'order')), undefined)
+    v.reason = '另有待核实事项'
+  })
+  assert.equal(run.budget.stop.dimension, 'tokens')
+  s.db.exec('PRAGMA query_only=ON')
+  const text = view(s)
+  assert.match(text, /calls 70%.*tokens 90%.*minutes 90%/)
+  assert.match(text, /35,932 tokens/)
+  assert.match(text, /软停时.*前轮信号 216,016/)
+  assert.match(text, /在途预留.*尾部预留/)
+  assert.match(text, /下一步.*预算软停/)
+  assert.doesNotMatch(text, /\/orche resume/)
+  const snap = JSON.parse(fs.readFileSync(path.join(s.dir, 'snapshot.json'), 'utf8'))
+  assert.deepEqual(snap.budgetPercent, { calls: 70, tokens: 98, minutes: 90 })
+  assert.equal(snap.pendingGates, 0)
+  assert.doesNotMatch(JSON.stringify(snap), /216016|2364068|forecast|leaseTag|digest/)
+  assert.match(statusText({ cwd: project }), /调用 70%.*实报 98%.*时长 90%.*软停.*待决门 0/)
+  assert.deepEqual(s.get(), run)
+})
+
+test('历史覆盖全部模型阶段，每代理每运行只累计一次审查轮数，路由仍用开发成败', async () => {
+  const { history: aggregate } = await import('../src/plan.ts')
+  const tasks = ['dev', 'dev', 'review', 'fix', 'signoff', 'test'].map((kind, i) => ({
+    kind,
+    id: String(i),
+    agent: 'codex',
+    state: 'done',
+    round: 1,
+    started: 1,
+    ended: 3,
+  }))
+  const dispatches = tasks.map((v) => ({ task: v.id, started: 1, ended: 3, usage: 10 }))
+  const run = { tasks, dispatches, state: 'delivered' }
+  const stats = aggregate({ all: () => [run] }).codex
+  assert.equal(stats.reviewRounds, 1)
+  assert.equal(stats.ok, 2)
+  assert.equal(stats.dispatches, 5)
+  assert.equal(stats.tokens, 50)
+  assert.equal(stats.ms, 10)
+  assert.deepEqual(Object.keys(stats.stages), ['dev', 'review', 'fix', 'signoff'])
+  tasks[3].state = 'failed'
+  assert.equal(aggregate({ all: () => [run] }).codex.failed, 0)
+})
+
 test('three independent thresholds persist, including jumps across both thresholds', () => {
   const r = sample({ tokens: 1000 })
   Object.assign(r, { calls: 7, tokens: 699, elapsed: 419999 })
