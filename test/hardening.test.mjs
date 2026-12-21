@@ -226,6 +226,30 @@ test('signoff requires a completed, passing verification bound to HEAD at both t
   assert.throws(resumed.advance, /修复提交/)
 })
 
+test('a prequeued signoff retry checks the latest verification before dispatch', () => {
+  const { r, verify, engine, sign } = scenario()
+  sign()
+  const first = r.tasks.at(-1)
+  first.result = result('blocked')
+  const recheck = { ...verify, id: 'recheck-final', passed: false }
+  const retry = {
+    ...first,
+    id: 'signoff-retry',
+    state: 'queued',
+    dependsOn: [recheck.id],
+    result: undefined,
+  }
+  r.tasks.push(recheck, retry)
+  engine.execute = async () => {}
+  assert.throws(() => engine.start(retry), /当前交付提交的回归验证/)
+  assert.equal(retry.state, 'queued')
+  assert.equal(r.dispatches.length, 0)
+  recheck.passed = true
+  engine.start(retry)
+  assert.equal(retry.state, 'running')
+  assert.equal(r.dispatches.length, 1)
+})
+
 test('five command outcomes and bounded failure excerpts survive review and signoff', async () => {
   const { r, verify, review, store, engine, sign } = scenario()
   const logs = new Map()
