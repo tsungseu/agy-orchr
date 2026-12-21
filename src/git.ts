@@ -166,21 +166,22 @@ export function readAt(dir: string, base: string, file: string) {
   assert(!text.includes('\0') && !text.includes('\ufffd'), '仅支持 UTF-8 文本 ' + name)
   return scrub(text)
 }
-export function readPage(dir: string, scope: string, start: number, lines: number, base = 'HEAD') {
+export function pageRows(dir: string, scope: string, base = 'HEAD') {
   const path = rel(scope)
   const info = git(dir, 'ls-tree', '-z', base, '--', path)
   if (info.startsWith('040000 tree ')) {
     const names = tracked(dir, base, [path])
       .filter((n) => allowed(n, [path]))
       .sort()
-    return { kind: 'directory', total: names.length, entries: names.slice(start - 1, start - 1 + lines) }
+    return { kind: 'directory' as const, rows: names }
   }
-  const source = readAt(dir, base, path).split(/\r?\n/)
-  return {
-    kind: 'file',
-    total: source.length,
-    content: clip(source.slice(start - 1, start - 1 + lines).join('\n'), 12000),
-  }
+  return { kind: 'file' as const, rows: readAt(dir, base, path).split(/\r?\n/) }
+}
+export function readPage(dir: string, scope: string, start: number, lines: number, base = 'HEAD') {
+  const { kind, rows } = pageRows(dir, scope, base)
+  const page = rows.slice(start - 1, start - 1 + lines)
+  if (kind === 'directory') return { kind, total: rows.length, entries: page }
+  return { kind, total: rows.length, content: clip(page.join('\n'), 12000) }
 }
 export function moduleIndex(names: string[], depth = 2) {
   const map = new Map<string, { path: string; files: number; tests: number; examples: string[] }>()
@@ -236,19 +237,45 @@ export function diffStat(dir: string, base: string) {
 export function verifyPaths(names: string[], scope: string[]) {
   for (const name of names) assert(allowed(rel(name), scope), '越权文件 ' + name)
 }
-export function filesForContext(dir: string, scopes: string[], spec: string, limit = 38000) {
+export function filesForContext(
+  dir: string,
+  scopes: string[],
+  spec: string,
+  limit = 38000,
+  priority: { changed?: string[]; defects?: string[] } = {},
+) {
   const names = scopes.length ? tracked(dir, 'HEAD', scopes).filter((p) => allowed(p, scopes)) : []
-  const tokens = spec.toLowerCase().match(/[a-z0-9_-]{3,}/g) || []
+  const changedNames = new Set(priority.changed)
+  const defects = new Set(priority.defects)
+  const words = new Set<string>()
+  const terms = spec.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()
+  for (const word of terms.match(/[a-z0-9]{3,}|\p{Script=Han}+/gu) || []) {
+    words.add(word)
+    if (/\p{Script=Han}/u.test(word)) {
+      const chars = Array.from(word)
+      for (let i = 1; i < chars.length; i++) words.add(chars[i - 1] + chars[i])
+    }
+  }
+  const tokens = [...words].slice(0, 512)
   const score = (p: string) =>
+    (defects.has(p) ? 4000 : changedNames.has(p) ? 2000 : 0) +
     (scopes.includes(p) ? 500 : 0) +
-    tokens.filter((t) => p.toLowerCase().includes(t)).length * 15 +
+    Math.min(450, tokens.filter((t) => p.toLowerCase().includes(t)).length * 15) +
     (/\.(ts|tsx|js|mjs|cjs|go|rs|py|cs|rb|cpp|java|jsx|vue|md|json|kt|swift|sql)$/i.test(p) ? 10 : 0) -
     (/(lock\.|lock$|\.min\.|\.map$|\.png$|\.pdf$|\.svg$|\.ico$)/.test(p) ? 500 : 0)
   const ranked = names
     .map((p) => ({ p, rank: score(p) }))
     .sort((a, b) => b.rank - a.rank || a.p.localeCompare(b.p))
   let rest = limit
-  const files: { path: string; content: string }[] = []
+  const files: {
+    path: string
+    content: string
+    start: number
+    end: number
+    total: number
+    truncated: boolean
+    next?: { path: string; start: number; lines: number }
+  }[] = []
   for (const { p, rank } of ranked.slice(0, 28)) {
     if (rest < 180 || rank < 0) break
     try {
@@ -257,8 +284,22 @@ export function filesForContext(dir: string, scopes: string[], spec: string, lim
       if (st.size > 1024 * 1024) continue
       const raw = fs.readFileSync(filename, 'utf8')
       if (raw.includes('\0') || raw.includes('\ufffd')) continue
-      const content = clip(scrub(raw.replace(/\r\n/g, '\n')), Math.min(rest, 10500))
-      files.push({ path: p, content })
+      const source = scrub(raw.replace(/\r\n/g, '\n'))
+      const body = source.replace(/\n$/, '')
+      const total = body.split('\n').length
+      const cap = Math.min(rest, 10500)
+      const cut = body.length > cap ? body.lastIndexOf('\n', cap) : body.length
+      const content = cut === body.length ? source : body.slice(0, Math.max(0, cut))
+      const end = cut < 0 ? 0 : body.slice(0, cut).split('\n').length
+      files.push({
+        path: p,
+        content,
+        start: 1,
+        end,
+        total,
+        truncated: end < total,
+        next: end < total ? { path: p, start: end + 1, lines: 250 } : undefined,
+      })
       rest -= content.length
     } catch {
       continue
@@ -267,6 +308,13 @@ export function filesForContext(dir: string, scopes: string[], spec: string, lim
   return {
     fileCount: names.length,
     index: ranked.slice(0, 350).map((x) => x.p),
+    indexOmitted: Math.max(0, ranked.length - 350),
+    indexReads:
+      ranked.length > 350
+        ? scopes
+            .filter((p) => ranked.slice(350).some((x) => allowed(x.p, [p])))
+            .map((path) => ({ path, start: 1, lines: 250 }))
+        : undefined,
     modules: moduleIndex(names).slice(0, 35),
     files,
     omitted: Math.max(0, names.length - files.length),

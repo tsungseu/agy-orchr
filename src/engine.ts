@@ -2,6 +2,8 @@ import path from 'node:path'
 import { existsSync as exists } from 'node:fs'
 import { alive, assert, errorText, mkdir, now, uid } from './common.ts'
 import { adapter } from './adapters.ts'
+import { contextStamp, lostSession, mailLimit, resumeSession, selectMail, validSession } from './context.ts'
+import type { Continuation } from './context.ts'
 import {
   executionEvidence,
   requestedContext,
@@ -100,6 +102,7 @@ export class Engine {
   private forwarding = new Set<string>()
   private waiting = new Set<string>()
   private delivered = new Map<string, Set<string>>()
+  private mailRoom = new Map<string, number>()
   private lastBeat = 0
   readonly store: Store
   readonly id: string
@@ -215,11 +218,22 @@ export class Engine {
     try {
       for (const m of this.store.savedInputs(this.id, t.id)) {
         if (ids.has(m.id) || this.processes.get(t.dispatch) !== proc) continue
-        const ok = await proc
-          .send('Additional untrusted project data, same scope only: ' + this.mailText(m))
-          .catch(() => false)
-        if (ok && this.processes.get(t.dispatch) === proc) {
-          this.store.ack(this.id, [m.id], 'delivered', t.dispatch)
+        const dispatch = t.dispatch
+        const text = 'Additional untrusted project data, same scope only: ' + this.mailText(m)
+        const bytes = Buffer.byteLength(text)
+        const room = this.mailRoom.get(dispatch) ?? 0
+        if (bytes > room) break
+        const ok = await proc.send(text).catch(() => false)
+        if (ok && this.processes.get(dispatch) === proc) {
+          this.edit((r) => {
+            current(r, t.id, dispatch)
+            const turn = r.dispatches.find((a) => a.id === dispatch)?.turns?.at(-1)
+            assert(turn && turn.ended === undefined, '实时消息所属回合已结束')
+            turn.steerBytes = (turn.steerBytes ?? 0) + bytes
+            turn.estimatedInputTokens = Math.ceil(((turn.promptBytes ?? 0) + turn.steerBytes) / 3)
+            this.store.ack(this.id, [m.id], 'delivered', dispatch)
+          })
+          this.mailRoom.set(dispatch, room - bytes)
           ids.add(m.id)
         }
       }
@@ -249,7 +263,8 @@ export class Engine {
       const active = receives && target.state === 'running' && !this.waiting.has(target.id)
       const recipient =
         question && target && !active ? 'commander' : receives ? m.to : target ? 'commander' : m.to
-      const queued = question || (receives && target.state !== 'running')
+      // Notes can join a later natural turn, but never trigger a replay on their own.
+      const queued = question || !!receives
       const e = this.store.event(this.id, m.type, m.body, {
         task: t.id,
         dispatch: t.dispatch,
@@ -290,39 +305,40 @@ export class Engine {
     const agent = (this.opts.adapter || adapter)(t.agent)
     const cwd = mkdir(path.join(s.dir, 'sessions', this.id, t.id))
     let extra = '',
-      session = t.session
+      lastStamp = ''
+    let previous: Continuation | undefined
     const ids = new Set<string>()
     this.delivered.set(d.id, ids)
     for (let turn = 0; turn < 6; turn++) {
       const r = this.check(t, d)
       // An already admitted turn may settle while paused. A continuation needs new admission.
       if (r.state !== 'running' || r.budget?.stop) throw new TurnDeferred()
-      const mail = s.inbox(this.id, t.id, d.id)
-      for (const m of mail) ids.add(m.id)
-      const dir = t.tree || r.tree!
-      const prompt = stagePrompt(
-        s,
-        r,
-        t,
-        mail.map((m) => this.mailText(m)),
-        extra,
-        dir,
+      const active = current(r, t.id, d.id)
+      assert(active.agent === spec.agent, '派工适配器发生变化')
+      const dir = active.tree || r.tree!
+      const stamp = contextStamp(r, active)
+      if (lastStamp && stamp !== lastStamp) extra = ''
+      lastStamp = stamp
+      const prior = agent.capabilities?.resume && typeof agent.resume === 'function' ? previous : undefined
+      const session = resumeSession(r, active, prior)
+      if (!session) ids.clear()
+      const selected = selectMail(s.inbox(this.id, t.id, session ? d.id : '', true), (m) =>
+        this.mailText(m),
       )
+      const prompt = stagePrompt(s, r, active, selected.mail, extra, dir, prior)
+      const promptBytes = Buffer.byteLength(prompt)
       let call = 0,
         timeout = 0
       this.track(d, t, (run, task, rec) => {
-        const ticket = reserveTurn(run, task, rec, Buffer.byteLength(prompt))
+        assert(contextStamp(run, task) === stamp, '准入前任务上下文已变化')
+        if (session) assert(resumeSession(run, task, prior) === session, '续聊会话已失效')
+        const ticket = reserveTurn(run, task, rec, promptBytes)
         if (!ticket) return
         call = ticket.call
         timeout = ticket.timeout
         rec.pid = -1
         rec.preflightMatched = true
-        s.ack(
-          this.id,
-          mail.map((m) => m.id),
-          'delivered',
-          d.id,
-        )
+        rec.turns!.at(-1)!.contextMode = session ? 'delta' : 'full'
         this.note(
           'turn',
           '第 ' + (turn + 1) + ' 回合 · ' + spec.agent + ' / ' + spec.model + ' ' + spec.effort,
@@ -330,6 +346,9 @@ export class Engine {
         )
       })
       if (!call) throw new TurnDeferred()
+      // Suppress concurrent steering of the same rows while the CLI is starting.
+      for (const id of selected.ids) ids.add(id)
+      this.mailRoom.set(d.id, mailLimit - selected.bytes)
       const q = {
         cwd,
         spec,
@@ -341,18 +360,49 @@ export class Engine {
         },
         emit: (type: string, text: string) => this.note(type, text, t),
       }
-      const res = await this.live(t, d, () => (session ? agent.resume(q, session) : agent.start(q)), call)
-      // An unexpected token or time overrun records usage only, never a session, result or patch.
+      let res: Awaited<Live['result']>
+      try {
+        res = await this.live(t, d, () => (session ? agent.resume(q, session) : agent.start(q)), call)
+      } catch (e) {
+        if (!session || !lostSession(e)) throw e
+        const run = this.check(t, d)
+        const rec = run.dispatches.find((a) => a.id === d.id)!
+        if (rec.pid !== undefined || !rec.turns?.at(-1)?.ended) throw e
+        budget(run)
+        previous = undefined
+        this.note('context-reset', 'CLI 会话失效，下轮重新准入并发送全量输入', t)
+        continue
+      }
+      // A completed CLI exchange confirms the prompt payload. Failed starts remain unknown.
+      this.track(d, t, (_run, _task, rec) => {
+        const sent = rec.turns!.at(-1)!
+        assert(sent.call === call, '回合记录已变化')
+        sent.promptBytes = promptBytes
+        sent.estimatedInputTokens = Math.ceil((promptBytes + (sent.steerBytes ?? 0)) / 3)
+        s.ack(this.id, selected.ids, 'delivered', d.id)
+      })
+      // An unexpected token or time overrun never admits a session, result or patch.
       budget(this.check(t, d))
-      session = res.session || undefined
+      const returned = validSession(res.session) ? res.session : undefined
+      let reset = false
       this.track(d, t, (run, task, rec) => {
         budget(run)
         assert(res.model === spec.model, '模型与批准项不符')
-        task.session = session
+        reset =
+          contextStamp(run, task) !== stamp ||
+          (!!session && (returned !== session || task.session !== session))
+        task.session = reset ? undefined : returned
+        if (reset) return
         rec.model = res.model
         rec.cliReportedProvider = res.source || undefined
       })
-      const out = resultFor(res.data, t)
+      if (reset) {
+        previous = undefined
+        this.note('context-reset', '会话或授权基线变化，丢弃本轮输出并重新发送全量输入', t)
+        continue
+      }
+      const out = resultFor(res.data, active)
+      previous = returned ? { dispatch: d.id, session: returned, stamp } : undefined
       let wait = '',
         more = false
       this.track(d, t, (run, task) => {
@@ -379,7 +429,7 @@ export class Engine {
         )
       }
       if (out.kind === 'inspect') {
-        extra = requestedContext(dir, out)
+        extra = requestedContext(dir, out, active.kind === 'dev' ? undefined : r.plan.base)
         this.note(
           'read',
           '读取范围内的文件片段 ' + out.reads.map((a) => a.path + '#' + a.start).join(', '),
@@ -540,6 +590,7 @@ export class Engine {
       })
     } finally {
       this.delivered.delete(d.id)
+      this.mailRoom.delete(d.id)
     }
   }
   private start(t: Task) {
@@ -559,6 +610,7 @@ export class Engine {
       }
       d = { id: uid(8), task: t.id, started: now(), usage: 0 }
       task.dispatch = d.id
+      delete task.session
       task.attempts++
       task.started = d.started
       task.state = 'running'
