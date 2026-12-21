@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { errorText, nearest, now } from './common.ts'
 import { Store } from './store.ts'
-import { consent, launchWorker } from './control.ts'
+import { consent, decide, decisionInput, launchWorker } from './control.ts'
 
 function processHook() {
   if (process.env.ORCHE_WORKER) return {}
@@ -13,16 +13,31 @@ function processHook() {
     payload.conversationId !== payload.rootConversationId
   )
     return {}
+  const choice = decisionInput(payload)
   const input = String(payload.lastUserInput || '').trim()
   const match = /^ORCHE OK [0-9A-F]{12}$/.test(input)
   const intent = /(?:\/orche\b|agy[- ]orche|多智能体编排|orche_(?:context|propose))/i.test(input)
-  if (!match && !intent) return {}
+  if (!match && !intent && !choice) return {}
   const project = nearest(payload.cwd)
   if (!fs.existsSync(path.join(project, '.git'))) return {}
   const s = new Store(project)
   try {
     if (payload.modelName && intent)
       s.setPref('currentModel', { model: String(payload.modelName).slice(0, 120), at: now() })
+    if (choice) {
+      const { run, wake, replay } = decide(s, payload)
+      if (wake) launchWorker(s, run.id, true)
+      const text = replay ? '已保留首次决策' : '已保存本次决策'
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: 'Agy Orche ' + text + ' · #' + run.id + '。请用 orche_view 查看当前状态。',
+            },
+          },
+        ],
+      }
+    }
     if (!match) return {}
     const previous = s.maybe()
     if (!previous?.gate) return {}

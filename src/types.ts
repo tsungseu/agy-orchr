@@ -119,7 +119,30 @@ export interface BudgetForecast {
   inFlightMs: number
   tailMs: number
 }
+export interface DecisionGate {
+  kind: 'task' | 'budget'
+  run: string
+  task: string
+  dispatch?: string
+  attempt: number
+  leaseTag: string
+  plan: string
+  code: string
+  question: string
+  options: { id: string; label: string }[]
+  expires: number
+  digest: string
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+  choice?: string
+  settled?: number
+  by?: string
+  stopDigest?: string
+  call?: number
+  used?: number
+}
 export interface BudgetStop {
+  ticket?: string
+  leaseTag?: string
   kind: 'soft' | 'hard'
   dimension: 'calls' | 'tokens' | 'minutes'
   at: number
@@ -131,6 +154,8 @@ export interface BudgetStop {
 export interface Dispatch {
   id: string
   task: string
+  leaseTag?: string
+  gateDigest?: string
   started: number
   ended?: number
   pid?: number
@@ -174,7 +199,13 @@ export interface Run {
   finished?: number
   calls: number
   tokens: number
-  budget?: { warned?: string[]; stop?: BudgetStop }
+  budget?: {
+    warned?: string[]
+    stop?: BudgetStop
+    permit?: { task: string; dispatch: string; digest: string; stop: BudgetStop }
+  }
+  gates?: DecisionGate[]
+  gateWait?: boolean
   qualityBlocked?: boolean
   head?: string
   tree?: string
@@ -189,7 +220,7 @@ export interface Run {
 }
 export type Severity = 'blocking' | 'major' | 'minor' | 'info'
 export interface Result {
-  kind: 'result' | 'inspect' | 'question'
+  kind: 'result' | 'inspect' | 'question' | 'decision'
   summary: string
   verdict: 'pass' | 'changes' | 'blocked'
   edits: { path: string; find: string; replace: string }[]

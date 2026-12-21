@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { alive, assert, atomic, clip, hash, location, mkdir, now, scrub, uid } from './common.ts'
 import type { Artifact, EventRow, Notice, Run, Task } from './types.ts'
+import { approvalText, cancelGates, expireGates } from './gates.ts'
 
 const pendingInput =
   "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type<>'note'"
@@ -150,7 +151,9 @@ export class Store {
   edit(id: string, fn: (r: Run) => void): Run {
     const r = this.tx(() => {
       const r = this.get(id)
+      if (r.gates?.length && !isTerminal(r) && r.state !== 'stopping') expireGates(this, r)
       fn(r)
+      if (r.state === 'stopping' || r.state === 'stopped') cancelGates(r)
       assert(hash(JSON.stringify(r.plan)) === r.hash, '计划不可原地修改')
       r.updated = now()
       this.db.prepare('UPDATE runs SET doc=? WHERE id=?').run(JSON.stringify(r), id)
@@ -184,6 +187,7 @@ export class Store {
       }
     } else if (!isTerminal(r) && (failure !== undefined || r.state === 'running')) {
       r.state = 'blocked'
+      if (failure !== undefined) delete r.gateWait
       r.reason = failure || '后台提前退出'
     } else if (r.state === 'pausing') {
       if (canRecover(r)) {
@@ -372,16 +376,21 @@ export class Store {
       task = user ? to : sender
     // Result messages have no replyTo. Only bind a peer response to a question
     // actually delivered to this dispatch, including during live steering.
-    const parent = this.db
+    assert(!approvalText(text), '普通答复不能代替用户审批')
+    const parents = this.db
       .prepare(
-        "SELECT q.id FROM events q WHERE q.run=? AND q.type='question' AND q.task=? AND q.sender=?" +
+        'SELECT q.id, EXISTS (SELECT 1 FROM events a WHERE ' +
+          linkedReply +
+          ") AS answered FROM events q WHERE q.run=? AND q.type='question' AND q.task=? AND q.sender=?" +
           (user
             ? ' AND q.id=?'
             : " AND q.recipient=? AND (q.receivedBy=? OR EXISTS (SELECT 1 FROM events d WHERE d.run=q.run AND d.replyTo=q.id AND d.type='receipt' AND d.sender=q.recipient AND d.dispatch=?))") +
-          ' ORDER BY q.seq DESC LIMIT 1',
+          ' ORDER BY answered, q.seq DESC LIMIT 2',
       )
-      .get(run, to, to, ...(user ? [opts.replyTo || ''] : [sender, dispatch ?? null, dispatch ?? null]))
-    const replyTo = parent && String(parent.id)
+      .all(run, to, to, ...(user ? [opts.replyTo || ''] : [sender, dispatch || null, dispatch || null]))
+    const ambiguous = !user && parents.length > 1 && !parents[1].answered
+    const parent = ambiguous || (!user && !dispatch) ? undefined : parents[0]
+    const replyTo = parent && (!opts.replyTo || opts.replyTo === parent.id) ? String(parent.id) : undefined
     const first = replyTo
       ? (this.db
           .prepare(
@@ -391,9 +400,27 @@ export class Store {
           )
           .get(run, replyTo) as unknown as EventRow | undefined)
       : undefined
-    if (first && first.sender === sender && first.text === clip(scrub(text), 4800)) return first
+    if (
+      first &&
+      first.sender === sender &&
+      first.recipient === to &&
+      (user || first.dispatch === dispatch) &&
+      first.text === clip(scrub(text), 4800)
+    )
+      return first
     if (accepts && replyTo && !first) {
       const answer = this.event(run, 'reply', text, { ...opts, task, replyTo, receipt: 'saved' })
+      assert(
+        answer.run === run &&
+          answer.type === 'reply' &&
+          answer.task === task &&
+          answer.sender === sender &&
+          answer.recipient === to &&
+          answer.dispatch === (dispatch || '') &&
+          answer.replyTo === replyTo &&
+          answer.receipt === 'saved',
+        '答复回执与当前线程不匹配',
+      )
       this.ack(run, [replyTo], 'processed', dispatch || sender)
       return answer
     }

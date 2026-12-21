@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { existsSync as exists } from 'node:fs'
-import { alive, assert, errorText, mkdir, now, uid } from './common.ts'
+import { alive, assert, errorText, hash, mkdir, now, uid } from './common.ts'
+import { budgetGate, gateReason, hasWork, held, openTaskGates, wakeGated } from './gates.ts'
 import { adapter } from './adapters.ts'
 import { contextStamp, lostSession, mailLimit, resumeSession, selectMail, validSession } from './context.ts'
 import type { Continuation } from './context.ts'
@@ -36,6 +37,7 @@ import {
   budget,
   budgetWarnings,
   enforceHardLimit,
+  exhausted,
   recordUsage,
   reserveTurn,
   settleTurn,
@@ -58,7 +60,8 @@ export function readyTasks(r: Run) {
   const ready: Task[] = []
   for (const t of r.tasks) {
     if (slots <= 0) break
-    if (t.state !== 'queued' || !t.dependsOn.every((d) => done.has(d))) continue
+    if (t.state !== 'queued' || !t.dependsOn.every((d) => done.has(d)) || held(r, t.id)) continue
+    if (r.budget?.permit && r.budget.permit.task !== t.id) continue
     if (!t.readOnly && !writers) continue
     if (!t.readOnly) writers--
     ready.push(t)
@@ -124,12 +127,14 @@ export class Engine {
       if (!isTerminal(r)) enforceHardLimit(r)
       for (const text of budgetWarnings(r)) this.store.event(r.id, 'budget-warning', text, { to: 'user' })
       const stop = r.budget?.stop
-      if (stop && stop !== previous)
+      if (stop && stop !== previous) {
+        budgetGate(this.store, r, stop)
         this.store.event(r.id, 'budget-stop', stop.reason + ' · ' + stop.dimension, {
           task: stop.task,
           dispatch: stop.dispatch,
           to: 'user',
         })
+      }
     })
   }
   private track(d: Dispatch, t: Task, fn: (r: Run, task: Task, dispatch: Dispatch) => void) {
@@ -254,7 +259,23 @@ export class Engine {
         !target.inputClosed &&
         ['queued', 'running', 'failed', 'blocked'].includes(target.state)
       if (m.type === 'reply') {
-        this.store.reply(r.id, m.body, { sender: t.id, to: m.to, dispatch: t.dispatch }, !!receives)
+        const reply = this.store.reply(
+          r.id,
+          m.body,
+          { sender: t.id, to: m.to, dispatch: t.dispatch },
+          !!receives,
+        )
+        // Ignored conflicts and orphan replies have already been audited by Store.reply.
+        if (reply)
+          assert(
+            reply.type === 'reply' &&
+              reply.run === r.id &&
+              reply.sender === t.id &&
+              reply.recipient === m.to &&
+              reply.dispatch === t.dispatch &&
+              reply.replyTo,
+            '同伴答复的回执与当前派工不一致',
+          )
         continue
       }
       const question = m.type === 'question'
@@ -402,6 +423,13 @@ export class Engine {
         continue
       }
       const out = resultFor(res.data, active)
+      if (out.kind === 'decision') {
+        this.track(d, t, (run, task, rec) => {
+          budget(run)
+          openTaskGates(s, run, task, rec, out)
+        })
+        return out
+      }
       previous = returned ? { dispatch: d.id, session: returned, stamp } : undefined
       let wait = '',
         more = false
@@ -514,6 +542,8 @@ export class Engine {
           })
         }
         output = await this.ask(t, d)
+        // Opening the gates already closed this dispatch atomically. No patch or mail is committed.
+        if (output.kind === 'decision') return
         budget(this.check(t, d))
         if (!t.readOnly) {
           checkTree(r.plan.project, t.tree!, t.branch!, t.base)
@@ -584,6 +614,7 @@ export class Engine {
         task.error = reason
         if (r.state !== 'stopping' && !isTerminal(r)) {
           r.state = 'blocked'
+          delete r.gateWait
           r.reason = r.reason && r.reason !== reason ? r.reason + '\n' + reason : reason
         }
         this.note('blocked', reason, t)
@@ -598,7 +629,8 @@ export class Engine {
     const r = this.edit((r) => {
       if (r.state !== 'running') return
       const task = r.tasks.find((x) => x.id === t.id)!
-      assert(task.state === 'queued', '任务重复派发')
+      assert(task.state === 'queued' && !held(r, task.id), '任务重复派发或仍有决策门')
+      if (r.budget?.permit && r.budget.permit.task !== task.id) return
       // A signoff retry is queued before its supplemental verification runs.
       if (task.kind === 'signoff') checkSignoff(r)
       if (!local(task) && !admit(r, task)) return
@@ -608,7 +640,13 @@ export class Engine {
         task.tree ??= treePath(r.plan.treeRoot, r.plan.project, r.id, t.id)
         task.branch ??= branchName(r.id, t.id)
       }
-      d = { id: uid(8), task: t.id, started: now(), usage: 0 }
+      d = {
+        id: r.budget?.permit?.dispatch ?? uid(8),
+        task: t.id,
+        started: now(),
+        usage: 0,
+        leaseTag: hash(this.lease),
+      }
       task.dispatch = d.id
       delete task.session
       task.attempts++
@@ -771,6 +809,13 @@ export class Engine {
             await this.poll()
             continue
           }
+          // A root decision can commit while the owner is draining its last invocation.
+          const boundary = this.edit((run) => {
+            if (!exhausted(run)) wakeGated(this.store, run)
+            if (run.state !== 'running') this.store.checkpoint(run)
+          })
+          if (boundary.owner) continue
+          settled = boundary
           break
         }
         budget(r)
@@ -779,7 +824,7 @@ export class Engine {
           this.merge(r, staged)
           continue
         }
-        const ready = readyTasks(r)
+        const ready = readyTasks(r).filter((t) => !this.pending.has(t.id))
         if (ready.length) {
           for (const t of ready) {
             if (this.r.state !== 'running') break
@@ -790,6 +835,20 @@ export class Engine {
         if (this.pending.size) {
           await this.poll()
           continue
+        }
+        if (r.tasks.some((t) => held(r, t.id))) {
+          // Re-read under BEGIN IMMEDIATE. Either the owner sees the release or the hook sees no owner.
+          const boundary = this.edit((run) => {
+            if (run.state !== 'running' || hasWork(run)) return
+            if (!run.tasks.some((t) => held(run, t.id))) return
+            run.state = 'blocked'
+            run.gateWait = true
+            run.reason = gateReason(run)
+            this.store.checkpoint(run)
+          })
+          if (boundary.owner) continue
+          settled = boundary
+          break
         }
         settled = this.advance(r)
         if (settled) break
