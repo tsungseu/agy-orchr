@@ -3,7 +3,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { assert, clip, errorText, scrub } from './common.ts'
 import { child, codexFlags, killTree, providerEnv, sync } from './process.ts'
-import type { Adapter, Agent, Invocation, Json, Live, ProviderSpec } from './types.ts'
+import type { Adapter, Agent, Invocation, Json, Live, ProviderSpec, TokenUsage } from './types.ts'
 
 type Response = Awaited<Live['result']>
 type Send = (input: Json) => void
@@ -20,16 +20,59 @@ type Driver = (
   q: Invocation,
   io: Channel,
 ) => { args: string[]; open: () => void; receive: (v: Json) => void }
-function tokens(v: any): number {
-  if (!v) return 0
-  return Math.max(
-    0,
-    Number(v.total_tokens ?? v.totalTokens) ||
-      (Number(v.input_tokens) || 0) +
-        (Number(v.output_tokens) || 0) +
-        (Number(v.cache_creation_input_tokens) || 0) +
-        (Number(v.cache_read_input_tokens) || 0),
-  )
+const usageParts = ['input', 'output', 'cached', 'cacheRead', 'cacheCreation', 'reasoning'] as const
+function count(v: unknown) {
+  const n = typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
+}
+export function tokenUsage(v?: Json): TokenUsage | undefined {
+  if (!v) return
+  const input = count(v.input_tokens ?? v.inputTokens ?? v.promptTokenCount)
+  const output = count(v.output_tokens ?? v.outputTokens ?? v.candidatesTokenCount)
+  const cacheRead = count(v.cache_read_input_tokens)
+  const cacheCreation = count(v.cache_creation_input_tokens)
+  const total = count(v.total_tokens ?? v.totalTokens ?? v.totalTokenCount)
+  const additive = [input, output, cacheRead, cacheCreation]
+  if (total === undefined && additive.every((n) => n === undefined)) return
+  const usage: TokenUsage = {
+    total: total ?? additive.reduce<number>((sum, n) => sum + (n ?? 0), 0),
+  }
+  if (!Number.isSafeInteger(usage.total)) return
+  const parts = {
+    input,
+    output,
+    cacheRead,
+    cacheCreation,
+    // Codex reports cached input and reasoning as subsets of input and output.
+    cached: count(v.cachedInputTokens ?? v.cached_input_tokens ?? v.cachedContentTokenCount),
+    reasoning: count(v.reasoningOutputTokens ?? v.reasoning_output_tokens ?? v.thoughtsTokenCount),
+  }
+  for (const key of usageParts) if (parts[key] !== undefined) usage[key] = parts[key]
+  return usage
+}
+function combineUsage(a: TokenUsage, b: TokenUsage, sign: 1 | -1): TokenUsage {
+  const result: TokenUsage = { total: a.total + sign * b.total }
+  for (const key of usageParts) {
+    const left = a[key],
+      right = b[key]
+    if (left !== undefined && right !== undefined && left + sign * right >= 0)
+      result[key] = left + sign * right
+    else if (left !== undefined && b.total === 0) result[key] = left
+    else if (sign === 1 && right !== undefined && a.total === 0) result[key] = right
+  }
+  return result
+}
+// undefined means a fresh thread. null means a resumed thread with no trusted baseline.
+export function codexUsage(frame?: Json, base?: TokenUsage | null) {
+  const total = tokenUsage(frame?.total),
+    last = tokenUsage(frame?.last)
+  if (base === undefined) return { reported: total ?? last, cursor: total ?? last }
+  if (base === null) return { reported: last, cursor: total }
+  if (total && total.total >= base.total) {
+    const delta = combineUsage(total, base, -1)
+    return { reported: last?.total === delta.total ? { ...last, ...delta } : delta, cursor: total }
+  }
+  return { reported: last, cursor: last ? combineUsage(base, last, 1) : base }
 }
 export function parseBody(value: unknown) {
   if (typeof value !== 'string') return value
@@ -190,6 +233,8 @@ const agy: Driver = (q, io) => {
       io.end()
     },
     receive(e) {
+      const usage = tokenUsage(e.result?.usage ?? e.error?.usage ?? e.step_update?.usage ?? e.usage)
+      if (usage) q.onUsage?.(usage)
       if (e.event === 'init') {
         model = e.init?.model || ''
         session = e.conversation_id || ''
@@ -211,7 +256,7 @@ const agy: Driver = (q, io) => {
         done = true
         io.complete({
           data: parseBody(r.structured_output ?? r.response),
-          usage: tokens(r.usage),
+          usage: usage?.total ?? null,
           model,
           session: r.conversation_id || session,
         })
@@ -247,6 +292,8 @@ const claude: Driver = (q, io) => {
   if (q.session) args.push('--resume', q.session)
   let model = '',
     sid = ''
+  const messages = new Map<string, TokenUsage>()
+  let observed: TokenUsage | undefined
   return {
     args,
     open() {
@@ -260,6 +307,13 @@ const claude: Driver = (q, io) => {
         checkModel(model, q.spec.model)
         io.emit('connected', 'Claude Code · ' + (model || '未报告模型'))
       } else if (v.type === 'assistant') {
+        const usage = tokenUsage(v.message?.usage ?? v.usage)
+        if (usage) {
+          // Repeated content blocks for the same assistant message are snapshots.
+          messages.set(v.message?.id || '', usage)
+          observed = [...messages.values()].reduce((sum, item) => combineUsage(sum, item, 1))
+          q.onUsage?.(observed)
+        }
         if (v.error)
           throw new Error(
             v.error + ' ' + (v.message?.content?.find((x: Json) => x.type === 'text')?.text || ''),
@@ -272,6 +326,8 @@ const claude: Driver = (q, io) => {
           if (c.type === 'tool_use')
             assert(c.name === 'StructuredOutput', 'Claude 调用了非许可工具 ' + c.name)
       } else if (v.type === 'result') {
+        const usage = tokenUsage(v.usage) ?? observed
+        if (usage) q.onUsage?.(usage)
         assert(
           v.subtype === 'success' && !v.is_error && !v.permission_denials?.length,
           v.errors?.[0] || v.result || 'Claude 缺失成功状态',
@@ -281,20 +337,21 @@ const claude: Driver = (q, io) => {
           data: parseBody(v.structured_output ?? v.result),
           model,
           session: v.session_id || sid,
-          usage: tokens(v.usage),
+          usage: usage?.total ?? null,
         })
       }
     },
   }
 }
 
-const codex: Driver = (q, io) => {
+function codex(q: Invocation, io: Channel, totals: Map<string, TokenUsage>): ReturnType<Driver> {
   const args = ['app-server', '--stdio', ...codexFlags()]
+  let base: TokenUsage | null | undefined
   let thread = '',
     turn = '',
     answer = '',
     model = '',
-    usage = 0,
+    usage: number | null = null,
     source = '',
     req = 40
   const awaiting = new Map<number, (ok: boolean) => void>()
@@ -362,6 +419,8 @@ const codex: Driver = (q, io) => {
         source = r.modelProvider
         thread = r.thread.id
         assert(model && thread, 'Codex 没有返回 thread 或 model')
+        base = q.session === thread ? totals.get(thread) ?? null : undefined
+        if (base === undefined) totals.delete(thread)
         checkModel(model, q.spec.model)
         assert(!source || q.spec.source.split(' · ')[0] === source, 'Codex 返回了未授权服务 ' + source)
         assert(r.sandbox?.type === 'readOnly', 'Codex 未处于只读沙箱')
@@ -378,9 +437,16 @@ const codex: Driver = (q, io) => {
           },
         })
       } else if (e.id === 3 || e.method === 'turn/started') turn = e.result?.turn?.id ?? p.turn?.id ?? turn
-      else if (e.method === 'thread/tokenUsage/updated')
-        usage = tokens(p.tokenUsage?.last || p.tokenUsage?.total)
-      else if (e.method === 'item/completed') {
+      else if (e.method === 'thread/tokenUsage/updated') {
+        if (!turn || (p.threadId && p.threadId !== thread) || (p.turnId && p.turnId !== turn)) return
+        // Every event in this turn uses the same pre-turn cursor, even on failure.
+        const { reported, cursor } = codexUsage(p.tokenUsage, base)
+        if (reported && (usage === null || reported.total >= usage)) {
+          usage = reported.total
+          if (cursor) totals.set(thread, cursor)
+          q.onUsage?.(reported)
+        } else if (!reported && cursor && usage === null) totals.set(thread, cursor)
+      } else if (e.method === 'item/completed') {
         const item = p.item
         if (item.type === 'agentMessage' && item.phase !== 'commentary') answer = item.text
         if (
@@ -448,7 +514,9 @@ const catalogue: Driver = (q, io) => {
   }
 }
 export function adapter(agent: Agent): Adapter {
-  const driver = { agy, codex, claude }[agent]
+  // Engine.ask owns one adapter per dispatch. No process-global session accounting.
+  const totals = new Map<string, TokenUsage>()
+  const driver: Driver = agent === 'codex' ? (q, io) => codex(q, io, totals) : { agy, claude }[agent]
   return {
     agent,
     capabilities: { steer: agent === 'codex', resume: true, schema: true },

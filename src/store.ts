@@ -33,8 +33,13 @@ export function idle(r: Run) {
   delete r.clock
 }
 export function canRecover(r: Run) {
-  if (r.owner && (r.owner.pid < 0 || alive(r.owner.pid))) return false
-  return !r.dispatches.some((d) => !d.ended && (d.pid === undefined || d.pid <= 0 || alive(d.pid)))
+  if (r.owner && (!Number.isSafeInteger(r.owner.pid) || r.owner.pid < 0 || alive(r.owner.pid)))
+    return false
+  return r.dispatches.every((d) => {
+    const pending = d.turns?.some((turn) => turn.ended === undefined)
+    if (d.ended && !pending && d.pid === undefined) return true
+    return d.pid !== undefined && Number.isSafeInteger(d.pid) && d.pid > 0 && !alive(d.pid)
+  })
 }
 export function snapshot(r: Run) {
   return {
@@ -164,7 +169,8 @@ export class Store {
   }
   checkpoint(r: Run, failure?: string) {
     assert(this.db.isTransaction, '检查点必须与运行状态一并提交')
-    idle(r)
+    // An unconfirmed live invocation still occupies its reservation and running time.
+    if (!r.dispatches.some((d) => d.turns?.some((turn) => turn.ended === undefined))) idle(r)
     delete r.owner
     delete r.report
     if (r.state === 'stopping') {

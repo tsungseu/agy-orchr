@@ -86,6 +86,42 @@ export interface Task extends Job {
   testedCommit?: string
   testResults?: { id: string; exit: number; passed: boolean }[]
 }
+export interface TokenUsage {
+  total: number
+  input?: number
+  output?: number
+  cached?: number
+  cacheRead?: number
+  cacheCreation?: number
+  reasoning?: number
+}
+export interface ModelTurn {
+  call: number
+  started: number
+  ended?: number
+  estimate: number
+  durationEstimate: number
+  reported: TokenUsage | null
+}
+export interface BudgetForecast {
+  previousTokens?: number
+  nextTokens: number
+  inFlightTokens: number
+  tailTokens: number
+  tailCalls: number
+  nextMs: number
+  inFlightMs: number
+  tailMs: number
+}
+export interface BudgetStop {
+  kind: 'soft' | 'hard'
+  dimension: 'calls' | 'tokens' | 'minutes'
+  at: number
+  reason: string
+  task?: string
+  dispatch?: string
+  forecast?: BudgetForecast
+}
 export interface Dispatch {
   id: string
   task: string
@@ -101,6 +137,7 @@ export interface Dispatch {
   source?: string
   version?: string
   usage: number
+  turns?: ModelTurn[]
   job?: string
 }
 export type RunState =
@@ -131,6 +168,8 @@ export interface Run {
   finished?: number
   calls: number
   tokens: number
+  budget?: { warned?: string[]; stop?: BudgetStop }
+  qualityBlocked?: boolean
   head?: string
   tree?: string
   reason?: string
@@ -190,7 +229,7 @@ export interface Notice {
 }
 export interface Live {
   pid?: number
-  result: Promise<{ data: unknown; usage: number; model: string; session: string; source?: string }>
+  result: Promise<{ data: unknown; usage: number | null; model: string; session: string; source?: string }>
   send: (message: string) => Promise<boolean>
   interrupt: () => void
   cancel: () => void
@@ -202,6 +241,7 @@ export interface Invocation {
   schema: object
   timeout: number
   session?: string
+  onUsage?: (usage: TokenUsage) => void
   emit: (type: string, message: string) => void
 }
 export interface Adapter {
