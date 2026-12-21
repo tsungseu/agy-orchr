@@ -23,11 +23,7 @@ import type { Store } from './store.ts'
 import type { Run, Json } from './types.ts'
 
 function budgetLocked(r: Run) {
-  return !!(
-    exhausted(r) ||
-    r.budget?.stop ||
-    (!r.budget && /^\s*预算已用尽/m.test(r.reason ?? ''))
-  )
+  return !!(exhausted(r) || r.budget?.stop || (!r.budget && /^\s*预算已用尽/m.test(r.reason ?? '')))
 }
 function recheckDigest(r: Run) {
   frozen(r)
@@ -218,9 +214,13 @@ export function decisionInput(payload: Json) {
     payload.isSubagent ||
     payload.isSynthetic ||
     payload.isUser === false ||
-    [payload.role, payload.sender, payload.lastUserInputRole, payload.message?.role, payload.inputSource].some(
-      (v) => v !== undefined && v !== 'user',
-    )
+    [
+      payload.role,
+      payload.sender,
+      payload.lastUserInputRole,
+      payload.message?.role,
+      payload.inputSource,
+    ].some((v) => v !== undefined && v !== 'user')
   )
     return
   const match = /^ORCHE DECIDE ([0-9A-F]{12}) ([a-z][a-z0-9-]{0,23})$/.exec(payload.lastUserInput)

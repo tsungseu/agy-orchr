@@ -75,8 +75,7 @@ export function idle(r: Run) {
   delete r.clock
 }
 export function canRecover(r: Run) {
-  if (r.owner && (!Number.isSafeInteger(r.owner.pid) || r.owner.pid < 0 || alive(r.owner.pid)))
-    return false
+  if (r.owner && (!Number.isSafeInteger(r.owner.pid) || r.owner.pid < 0 || alive(r.owner.pid))) return false
   return r.dispatches.every((d) => {
     const pending = d.turns?.some((turn) => turn.ended === undefined)
     if (d.ended && !pending && d.pid === undefined) return true

@@ -4,7 +4,10 @@ import type { BudgetStop, DecisionGate, Dispatch, Result, Run, Task } from './ty
 
 // Only these data choices can enter a new dispatch. The worker supplies no labels or actions.
 const catalog = new Map<string, [string, string, string, string, string]>([
-  ['implementation=minimal|readable', ['原范围内的实现取向', 'minimal', '最小改动', 'readable', '可读性优先']],
+  [
+    'implementation=minimal|readable',
+    ['原范围内的实现取向', 'minimal', '最小改动', 'readable', '可读性优先'],
+  ],
   ['evidence=by-file|by-risk', ['证据的排列方式', 'by-file', '按文件', 'by-risk', '按风险']],
   ['summary=brief|detailed', ['任务总结的详略', 'brief', '简明', 'detailed', '详细']],
 ])
@@ -57,9 +60,7 @@ function seal(g: DecisionGate) {
 }
 
 export function taskBatch(r: Run, g: DecisionGate) {
-  return (r.gates ?? []).filter(
-    (x) => x.kind === 'task' && x.task === g.task && x.dispatch === g.dispatch,
-  )
+  return (r.gates ?? []).filter((x) => x.kind === 'task' && x.task === g.task && x.dispatch === g.dispatch)
 }
 
 function batchDigest(batch: DecisionGate[]) {
@@ -322,7 +323,10 @@ export function wakeGated(s: Store, r: Run) {
       if (t.state !== 'blocked' || held(r, t.id)) continue
       const d = r.dispatches.find((x) => x.id === t.dispatch)
       if (d?.outcome !== 'paused') continue
-      if (t.result?.kind === 'question' && (s.questions(r.id, t.id, 1).length || !s.hasPendingReply(r.id, t.id)))
+      if (
+        t.result?.kind === 'question' &&
+        (s.questions(r.id, t.id, 1).length || !s.hasPendingReply(r.id, t.id))
+      )
         return
       requeue(t)
     }

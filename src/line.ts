@@ -27,12 +27,9 @@ export function statusText(input: Json) {
   if (!cwd) return ''
   const snap = readJSON(path.join(location(nearest(cwd)), 'snapshot.json'))
   if (!snap) return ''
-  const pct = (v: unknown) =>
-    typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? `${v}%` : '—'
+  const pct = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? `${v}%` : '—')
   const b = snap.budgetPercent
-  const budget = b
-    ? `  │  预算 调用 ${pct(b.calls)} · 实报 ${pct(b.tokens)} · 时长 ${pct(b.minutes)}`
-    : ''
+  const budget = b ? `  │  预算 调用 ${pct(b.calls)} · 实报 ${pct(b.tokens)} · 时长 ${pct(b.minutes)}` : ''
   const stop = snap.budgetStop === 'soft' ? ' 软停' : snap.budgetStop === 'hard' ? ' 硬停' : ''
   const gates =
     Number.isSafeInteger(snap.pendingGates) && snap.pendingGates >= 0
