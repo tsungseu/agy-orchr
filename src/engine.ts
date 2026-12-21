@@ -499,6 +499,8 @@ export class Engine {
       assert(r.state === 'running', '当前运行已暂停')
       const task = r.tasks.find((x) => x.id === t.id)!
       assert(task.state === 'queued', '任务重复派发')
+      // A signoff retry is queued before its supplemental verification runs.
+      if (task.kind === 'signoff') checkSignoff(r)
       if (t.kind === 'baseline' || t.kind === 'dev' || t.kind === 'fix') {
         task.base ??= t.kind === 'baseline' ? r.plan.base : r.head
         task.tree ??= treePath(r.plan.treeRoot, r.plan.project, r.id, t.id)
