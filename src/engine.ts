@@ -28,7 +28,17 @@ import {
 import { runTest } from './execute.ts'
 import { reviewCycle, stage } from './plan.ts'
 import { verifyProvider } from './process.ts'
-import { current, frozen, isTerminal, usedTime, Store } from './store.ts'
+import { current, frozen, isTerminal, Store } from './store.ts'
+import {
+  admit,
+  budget,
+  budgetWarnings,
+  enforceHardLimit,
+  recordUsage,
+  reserveTurn,
+  settleTurn,
+} from './budget.ts'
+import type { TokenUsage } from './types.ts'
 import { writeReport } from './view.ts'
 import type { Adapter, Agent, Dispatch, EventRow, Live, Result, Run, Task } from './types.ts'
 
@@ -54,14 +64,10 @@ export function readyTasks(r: Run) {
   }
   return ready
 }
-function budget(r: Run, model = false) {
-  const s = r.plan.settings,
-    remaining = s.minutes * 60000 - usedTime(r)
-  assert(
-    remaining > 0 && (!model || r.calls < s.calls) && r.tokens < s.tokens,
-    '预算已用尽，请检查用量并重新确认后续方案',
-  )
-  return Math.max(1, Math.min(model ? 20 * 60000 : 10 * 60000, remaining))
+class TurnDeferred extends Error {}
+class QualityFailure extends Error {}
+function quality(ok: unknown, message: string) {
+  if (!ok) throw new QualityFailure(message)
 }
 function hasRepairCommit(fix: Task | undefined) {
   return !!fix?.base && !!fix.commit && fix.commit !== fix.base
@@ -70,17 +76,17 @@ function checkSignoff(r: Run) {
   const review = r.tasks.filter((t) => t.kind === 'review').at(-1)
   const fix = r.tasks.filter((t) => t.kind === 'fix').at(-1)
   const repaired = hasRepairCommit(fix)
-  assert(
+  quality(
     !serious(review?.result) || (review?.round === fix?.round && repaired),
     '质量检查未通过，末轮独立审查仍有严重意见或要求修改，本轮没有修复提交',
   )
-  assert(
+  quality(
     !repaired || (fix?.state === 'done' && !!fix.merged && fix.merged === r.head),
     '质量检查未通过，本轮修复提交尚未完成集成或与当前交付提交不一致',
   )
-  assert(!serious(fix?.result), '质量检查未通过，修复复核仍有阻塞项')
+  quality(!serious(fix?.result), '质量检查未通过，修复复核仍有阻塞项')
   const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
-  assert(
+  quality(
     verify?.state === 'done' &&
       verify.passed === true &&
       !!verify.testedCommit &&
@@ -109,7 +115,19 @@ export class Engine {
     return this.store.get(this.id)
   }
   private edit(fn: (r: Run) => void) {
-    return this.store.owned(this.id, this.lease, fn)
+    return this.store.owned(this.id, this.lease, (r) => {
+      const previous = r.budget?.stop
+      fn(r)
+      if (!isTerminal(r)) enforceHardLimit(r)
+      for (const text of budgetWarnings(r)) this.store.event(r.id, 'budget-warning', text, { to: 'user' })
+      const stop = r.budget?.stop
+      if (stop && stop !== previous)
+        this.store.event(r.id, 'budget-stop', stop.reason + ' · ' + stop.dimension, {
+          task: stop.task,
+          dispatch: stop.dispatch,
+          to: 'user',
+        })
+    })
   }
   private track(d: Dispatch, t: Task, fn: (r: Run, task: Task, dispatch: Dispatch) => void) {
     return this.edit((r) => fn(r, current(r, t.id, d.id), r.dispatches.find((a) => a.id === d.id)!))
@@ -132,11 +150,14 @@ export class Engine {
     )
     return r
   }
-  private async live(t: Task, d: Dispatch, start: () => Live) {
-    this.track(d, t, (r, _task, rec) => {
-      assert(r.state !== 'stopping' && !isTerminal(r), '用户已请求停止')
-      rec.pid = -1
-    })
+  private async live(t: Task, d: Dispatch, start: () => Live, call?: number) {
+    // Model calls have already acquired the PID fence and reservation together.
+    if (call === undefined)
+      this.track(d, t, (r, _task, rec) => {
+        assert(r.state !== 'stopping' && !isTerminal(r), '用户已请求停止')
+        budget(r)
+        rec.pid = -1
+      })
     let proc: Live | undefined
     let settled = false
     try {
@@ -147,10 +168,14 @@ export class Engine {
       })
       const result = await proc.result
       settled = true
+      // Account before cancellation, model, schema or output checks can reject the response.
+      const total = result.usage
+      if (call !== undefined && total != null)
+        this.track(d, t, (r, _task, rec) => recordUsage(r, rec, call, { total }))
       this.check(t, d)
       return result
     } catch (e) {
-      if (proc) {
+      if (proc && !settled) {
         proc.cancel()
         await proc.result.catch(() => {})
         settled = true
@@ -162,6 +187,7 @@ export class Engine {
         this.track(d, t, (_r, _task, rec) => {
           const pid = proc?.pid
           assert(pid === undefined || (pid > 0 && !alive(pid)), '派工进程仍存活或 PID 未确认')
+          if (call !== undefined) settleTurn(rec)
           delete rec.pid
         })
       }
@@ -268,8 +294,9 @@ export class Engine {
     const ids = new Set<string>()
     this.delivered.set(d.id, ids)
     for (let turn = 0; turn < 6; turn++) {
-      const r = this.check(t, d),
-        timeout = budget(r, true)
+      const r = this.check(t, d)
+      // An already admitted turn may settle while paused. A continuation needs new admission.
+      if (r.state !== 'running' || r.budget?.stop) throw new TurnDeferred()
       const mail = s.inbox(this.id, t.id, d.id)
       for (const m of mail) ids.add(m.id)
       const dir = t.tree || r.tree!
@@ -281,8 +308,14 @@ export class Engine {
         extra,
         dir,
       )
-      this.track(d, t, (run, _task, rec) => {
-        run.calls++
+      let call = 0,
+        timeout = 0
+      this.track(d, t, (run, task, rec) => {
+        const ticket = reserveTurn(run, task, rec, Buffer.byteLength(prompt))
+        if (!ticket) return
+        call = ticket.call
+        timeout = ticket.timeout
+        rec.pid = -1
         rec.preflightMatched = true
         s.ack(
           this.id,
@@ -296,40 +329,42 @@ export class Engine {
           t,
         )
       })
+      if (!call) throw new TurnDeferred()
       const q = {
         cwd,
         spec,
         prompt,
         timeout,
         schema: resultSchema,
+        onUsage: (usage: TokenUsage) => {
+          this.track(d, t, (run, _task, rec) => recordUsage(run, rec, call, usage))
+        },
         emit: (type: string, text: string) => this.note(type, text, t),
       }
-      const res = await this.live(t, d, () => (session ? agent.resume(q, session) : agent.start(q)))
+      const res = await this.live(t, d, () => (session ? agent.resume(q, session) : agent.start(q)), call)
+      // An unexpected token or time overrun records usage only, never a session, result or patch.
+      budget(this.check(t, d))
       session = res.session || undefined
       this.track(d, t, (run, task, rec) => {
+        budget(run)
         assert(res.model === spec.model, '模型与批准项不符')
         task.session = session
         rec.model = res.model
         rec.cliReportedProvider = res.source || undefined
-        rec.usage += res.usage
-        run.tokens += res.usage
       })
-      budget(this.r)
       const out = resultFor(res.data, t)
       let wait = '',
         more = false
       this.track(d, t, (run, task) => {
+        budget(run)
         more = out.kind === 'result' && s.hasNewInput(this.id, t.id, d.id)
         // A superseded patch may still carry the first answer to a waiting peer.
         wait = this.receive(run, task, out, more)
         if (more) return
         if (out.kind === 'question') task.result = { ...out, edits: [] }
         else delete task.result
-        if (out.kind === 'result') {
-          // Keep the input available across inspections, replay and interrupted sessions.
-          s.ack(this.id, [...ids], 'processed', d.id)
-          task.inputClosed = true
-        }
+        // Input stays delivered until the task completion transaction commits.
+        if (out.kind === 'result') task.inputClosed = true
       })
       if (out.kind === 'question') {
         if (wait && (await this.awaitPeer(t, d, wait))) {
@@ -429,13 +464,16 @@ export class Engine {
           })
         }
         output = await this.ask(t, d)
-        this.check(t, d)
+        budget(this.check(t, d))
         if (!t.readOnly) {
           checkTree(r.plan.project, t.tree!, t.branch!, t.base)
+          budget(this.check(t, d))
           commit = applyAndCommit(t, output.edits)
         }
       }
-      this.track(d, t, (_run, task, rec) => {
+      this.track(d, t, (run, task, rec) => {
+        budget(run)
+        assert(run.state !== 'stopping' && !isTerminal(run), '用户已请求停止')
         if (output) {
           const { edits, ...report } = output
           task.result = { ...report, edits: [] }
@@ -467,6 +505,10 @@ export class Engine {
         task.ended = rec.ended = now()
         rec.outcome = 'completed'
         task.state = commit ? 'ready' : 'done'
+        if (output) {
+          const ids = this.delivered.get(d.id)
+          if (ids) this.store.ack(this.id, [...ids], 'processed', d.id)
+        }
         this.note(
           'completed',
           passed === false ? '测试执行完毕，存在失败项' : commit ? '等待集成' : '已完成',
@@ -475,6 +517,13 @@ export class Engine {
       })
     } catch (e) {
       this.track(d, t, (r, task, rec) => {
+        if (e instanceof TurnDeferred && rec.pid === undefined) {
+          rec.ended = task.ended = now()
+          rec.outcome = 'paused'
+          task.state = 'blocked'
+          this.note('deferred', '已停止新回合，保留未处理指令', task)
+          return
+        }
         const reason = errorText(e)
         // An unconfirmed process must remain visible to the recovery fence.
         if (rec.pid === undefined) {
@@ -494,13 +543,15 @@ export class Engine {
     }
   }
   private start(t: Task) {
-    let d: Dispatch
+    let d: Dispatch | undefined
     const r = this.edit((r) => {
-      assert(r.state === 'running', '当前运行已暂停')
+      if (r.state !== 'running') return
       const task = r.tasks.find((x) => x.id === t.id)!
       assert(task.state === 'queued', '任务重复派发')
       // A signoff retry is queued before its supplemental verification runs.
       if (task.kind === 'signoff') checkSignoff(r)
+      if (!local(task) && !admit(r, task)) return
+      if (local(task)) budget(r)
       if (t.kind === 'baseline' || t.kind === 'dev' || t.kind === 'fix') {
         task.base ??= t.kind === 'baseline' ? r.plan.base : r.head
         task.tree ??= treePath(r.plan.treeRoot, r.plan.project, r.id, t.id)
@@ -522,8 +573,9 @@ export class Engine {
         sender: 'commander',
       })
     })
+    if (!d) return
     const task = r.tasks.find((x) => x.id === t.id)!
-    const p = this.execute(task, d!).finally(() => {
+    const p = this.execute(task, d).finally(() => {
       this.pending.delete(t.id)
     })
     this.pending.set(t.id, p)
@@ -581,7 +633,7 @@ export class Engine {
       }
       return undefined
     } else if (last.kind === 'signoff') {
-      assert(
+      quality(
         last.result && !serious(last.result),
         '质量检查未通过，最终审核未批准交付 · ' + last.result?.summary,
       )
@@ -595,6 +647,7 @@ export class Engine {
       )
       const ref = this.store.artifact(r.id, last, 'delivery-diff', diff(r.tree!, r.plan.base))
       return this.edit((run) => {
+        budget(run)
         assert(run.state === 'running' && run.head === r.head, '签收时运行状态发生变化')
         assert(
           run.dispatches.every((d) => d.ended),
@@ -613,11 +666,13 @@ export class Engine {
   private prepare() {
     const r = this.edit((r) => {
       assert(r.state === 'running', '当前运行不允许派工')
+      assert(!r.budget?.stop && !r.qualityBlocked, '预算或质量检查仍处于阻塞状态')
       assert(
-        r.dispatches.every((d) => d.ended),
+        r.dispatches.every((d) => d.ended && !d.turns?.some((turn) => turn.ended === undefined)),
         '仍有未结算的派工，请核实 PID 后恢复',
       )
-      r.clock = now()
+      r.clock ??= now()
+      budget(r)
       if (!r.tree) {
         r.tree = treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')
         r.head = r.plan.base
@@ -639,7 +694,7 @@ export class Engine {
   private async poll() {
     const r = this.r
     if (r.state === 'stopping') for (const proc of this.processes.values()) proc.cancel()
-    else
+    else if (r.state === 'running' && !r.budget?.stop)
       for (const t of r.tasks.filter((t) => t.state === 'running' && t.dispatch && !local(t))) {
         const proc = this.processes.get(t.dispatch!)
         if (proc) void this.steer(t, proc).catch(() => {})
@@ -653,6 +708,7 @@ export class Engine {
   async run() {
     let settled: Run | undefined
     let failure: string | undefined
+    let qualityBlocked = false
     try {
       if (this.r.state === 'running') this.prepare()
       while (true) {
@@ -688,6 +744,7 @@ export class Engine {
       }
     } catch (e) {
       failure = errorText(e)
+      qualityBlocked = e instanceof QualityFailure
       for (const p of this.processes.values()) {
         try {
           p.cancel()
@@ -699,6 +756,7 @@ export class Engine {
     } finally {
       if (!settled) {
         settled = this.edit((r) => {
+          if (qualityBlocked) r.qualityBlocked = true
           if (failure !== undefined && r.state !== 'stopping' && !isTerminal(r))
             this.note('blocked', failure)
           this.store.checkpoint(r, failure)

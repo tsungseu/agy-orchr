@@ -5,12 +5,21 @@ import { alive, assert, dataRoot, errorText, hash, key, now, pluginRoot, real, u
 import { checkTree, dirty, head, treePath } from './git.ts'
 import { stage } from './plan.ts'
 import { canRecover, frozen, isTerminal } from './store.ts'
+import { exhausted, settleTurn } from './budget.ts'
 import { cleanData } from './policy.ts'
 import type { Store } from './store.ts'
 import type { Run, Json } from './types.ts'
 
+function budgetLocked(r: Run) {
+  return !!(
+    exhausted(r) ||
+    r.budget?.stop ||
+    (!r.budget && /^\s*预算已用尽/m.test(r.reason ?? ''))
+  )
+}
 function recheckDigest(r: Run) {
   frozen(r)
+  assert(!budgetLocked(r), '预算已用尽或已软停，不能通过补验绕过预算')
   const last = r.tasks.at(-1)
   assert(
     !r.owner &&
@@ -62,6 +71,7 @@ export function consent(
     )
     if (r.gate.supplement) {
       recheckDigest(r)
+      delete r.qualityBlocked
       r.rechecked = now()
       const after = r.tasks.at(-1)!
       r.tasks.push(
@@ -141,6 +151,8 @@ function recover(s: Store, r: Run) {
   delete r.clock
   delete r.owner
   for (const d of r.dispatches) {
+    // canRecover has fenced unknown and surviving processes before any reservation is released.
+    settleTurn(d)
     if (!d.ended) {
       d.retired = true
       d.ended = now()
@@ -204,8 +216,9 @@ export function control(s: Store, action: string, id?: string, start = true) {
       frozen(r)
       assert(['paused', 'blocked', 'running', 'pausing'].includes(r.state), '当前状态无法恢复')
       assert(!r.owner || !alive(r.owner.pid), '后台仍在运行，请等待当前任务到达安全边界')
-      if (r.reason?.startsWith('质量检查未通过') || r.reason?.startsWith('预算已用尽'))
-        throw new Error('验收未通过或超出已批准预算。请停止并重新规划。')
+      const legacyQuality = !r.budget && /^\s*质量检查未通过/m.test(r.reason ?? '')
+      if (budgetLocked(r) || r.qualityBlocked || legacyQuality)
+        throw new Error('验收未通过、预算已用尽或预算软停。不能通过恢复绕过限制。')
       for (const t of r.tasks.filter((t) => t.result?.kind === 'question' && t.state === 'blocked')) {
         assert(
           !s.questions(r.id, t.id, 1).length && s.hasPendingReply(r.id, t.id),
