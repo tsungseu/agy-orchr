@@ -220,6 +220,13 @@ test('signoff requires a completed, passing verification bound to HEAD at both t
     assert.throws(after.advance, /当前交付提交的回归验证/)
     assert.equal(after.r.state, 'running')
   }
+  for (const state of ['running', 'failed']) {
+    const after = scenario()
+    after.sign()
+    after.verify.state = state
+    assert.throws(after.advance, /当前交付提交的回归验证/)
+    assert.equal(after.r.state, 'running')
+  }
   const resumed = scenario()
   resumed.sign()
   resumed.review.result = result('changes')
@@ -245,6 +252,13 @@ test('a prequeued signoff retry checks the latest verification before dispatch',
   assert.equal(retry.state, 'queued')
   assert.equal(r.dispatches.length, 0)
   recheck.passed = true
+  for (const state of ['running', 'failed']) {
+    recheck.state = state
+    assert.throws(() => engine.start(retry), /当前交付提交的回归验证/)
+    assert.equal(retry.state, 'queued')
+    assert.equal(r.dispatches.length, 0)
+  }
+  recheck.state = 'done'
   engine.start(retry)
   assert.equal(retry.state, 'running')
   assert.equal(r.dispatches.length, 1)
