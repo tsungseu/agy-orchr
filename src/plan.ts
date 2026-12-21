@@ -12,6 +12,7 @@ import {
 } from './git.ts'
 import { cleanData, commands, defaults, settings, testHints } from './policy.ts'
 import { resolveProvider } from './process.ts'
+import { dispatchUsage, hideCodes } from './store.ts'
 import type { Store } from './store.ts'
 import type { Agent, Job, Json, Plan, Run, Settings, Task, Template } from './types.ts'
 
@@ -43,23 +44,52 @@ export function context(store: Store, goal: string) {
     recent: history(store),
   }
 }
+function stageStats() {
+  return { ok: 0, failed: 0, ms: 0, tokens: 0, dispatches: 0, incompleteUsage: 0 }
+}
+function agentStats() {
+  const stages: Record<string, ReturnType<typeof stageStats>> = {}
+  return { ...stageStats(), reviewRounds: 0, stages }
+}
 export function history(store: Store) {
-  const out: Record<
-    string,
-    { ok: number; failed: number; ms: number; tokens: number; dispatches: number; reviewRounds: number }
-  > = {}
-  for (const r of store.all(15))
-    for (const t of r.tasks)
-      if (t.kind === 'dev' && t.started && t.ended) {
-        const v = (out[t.agent] ??= { ok: 0, failed: 0, ms: 0, tokens: 0, dispatches: 0, reviewRounds: 0 })
-        const attempts = r.dispatches.filter((d) => d.task === t.id && d.ended)
-        if (t.state === 'done' && r.state === 'delivered') v.ok++
-        if (t.state === 'failed') v.failed++
-        v.ms += attempts.reduce((sum, d) => sum + d.ended! - d.started, 0)
-        v.tokens += attempts.reduce((sum, d) => sum + d.usage, 0)
-        v.dispatches += attempts.length
-        v.reviewRounds += r.tasks.filter((a) => a.kind === 'review' && a.state === 'done').length
+  const out: Record<string, ReturnType<typeof agentStats>> = {}
+  for (const r of store.all(15)) {
+    const counted = new Set<Agent>()
+    const rounds = new Set(
+      r.tasks.filter((t) => t.kind === 'review' && t.state === 'done').map((t) => t.round || t.id),
+    ).size
+    for (const t of r.tasks) {
+      if (!['dev', 'review', 'fix', 'signoff'].includes(t.kind)) continue
+      const attempts = r.dispatches.filter((d) => d.task === t.id && d.ended !== undefined)
+      if (!(t.started && t.ended) && !attempts.length) continue
+      const v = (out[t.agent] ??= agentStats())
+      const stage = (v.stages[t.kind] ??= stageStats())
+      if (!counted.has(t.agent)) {
+        counted.add(t.agent)
+        v.reviewRounds += rounds
       }
+      // Keep the original development-only success signals used by route().
+      if (t.started && t.ended) {
+        if (t.state === 'done' && r.state === 'delivered') {
+          stage.ok++
+          if (t.kind === 'dev') v.ok++
+        }
+        if (t.state === 'failed') {
+          stage.failed++
+          if (t.kind === 'dev') v.failed++
+        }
+      }
+      for (const d of attempts) {
+        const usage = dispatchUsage(d)
+        for (const stats of [stage, v]) {
+          stats.dispatches++
+          if (Number.isFinite(d.started)) stats.ms += Math.max(0, d.ended! - d.started)
+          if (usage != null) stats.tokens += usage
+          if (usage == null || d.turns?.some((turn) => turn.reported == null)) stats.incompleteUsage++
+        }
+      }
+    }
+  }
   return out
 }
 function route(
@@ -363,14 +393,32 @@ export function approval(r: Run) {
       ' 分钟 / ' +
       s.tokens +
       ' tokens（已报告用量）',
+    '预算预警  调用、CLI 报告用量（非账单）和运行时长分别达到 70% 与 90% 时各提示一次。',
+    '引擎估算  调用前检查在途预留与后续审查、修复、签收的尾部预留，余量不足时软停。',
+    '软停须由根会话用户决定原上限内单次放行或停止。恢复和补验均不能提高硬上限。',
     '分支  ' + p.delivery + '  · 仅本地交付，不推送',
     '目录  ' + treePath(p.treeRoot, p.project, r.id, 'delivery'),
     '各任务在同级独立工作树执行。外部 CLI 使用自身账户或自定义服务，测试可执行项目代码。仅批准可信仓库。',
     '摘要  ' + r.hash,
-    r.gate?.supplement && r.gate.expires < now()
+  ]
+    .map((line) => hideCodes(r, line))
+    .concat(confirmation(r))
+    .join('\n')
+}
+function confirmation(r: Run) {
+  const g = r.gate
+  if (!g || r.state !== 'pending') return '此确认已关闭'
+  if (!Number.isSafeInteger(g.expires) || g.expires <= now())
+    return g.supplement
       ? '补验确认已过期，请用 /orche reverify 重新申请。'
-      : r.gate
-        ? '单独发送以下一行确认，截止 ' + fmtTime(r.gate.expires) + '\nORCHE OK ' + r.gate.code
-        : '此确认已关闭',
-  ].join('\n')
+      : '方案确认已过期，请用 /orche stop 停止旧方案后重新规划。'
+  const matches = g.supplement
+    ? r.head &&
+      r.approved?.digest === r.hash &&
+      r.rechecked === undefined &&
+      g.digest === hash(r.hash + '|' + r.head + '|recheck')
+    : !r.approved && g.digest === r.hash
+  if (!matches || hash(JSON.stringify(r.plan)) !== r.hash || !/^[0-9A-F]{12}$/.test(g.code))
+    return '审批绑定已失效，请核对方案并重新规划。'
+  return '单独发送以下一行确认，截止 ' + fmtTime(g.expires) + '\nORCHE OK ' + g.code
 }

@@ -16,6 +16,86 @@ const configure = (v) => {
   v.compareBase = false
 }
 
+test('只读上下文分列实发、重复量估算、在途预留和 CLI 分项，换派工不借用全量', async (t) => {
+  const { view, report } = await import('../src/view.ts')
+  const f = fixture(configure)
+  t.after(f.cleanup)
+  const { s, r } = f
+  const turn = { started: 1, ended: 2, estimate: 9001, durationEstimate: 1000 }
+  const doc = s.edit(r.id, (v) => {
+    v.calls = 3
+    v.tokens = 14
+    v.budget = {}
+    v.dispatches.push(
+      {
+        id: 'full-then-delta',
+        task: 'order',
+        started: 1,
+        usage: 14,
+        turns: [
+          {
+            ...turn,
+            call: 1,
+            contextMode: 'full',
+            promptBytes: 900,
+            estimatedInputTokens: 300,
+            reported: { total: 13, input: 9, output: 4, cacheRead: 0 },
+          },
+          {
+            ...turn,
+            call: 2,
+            ended: undefined,
+            contextMode: 'delta',
+            promptBytes: 120,
+            steerBytes: 6,
+            estimatedInputTokens: 42,
+            reported: { total: 1 },
+          },
+        ],
+      },
+      {
+        id: 'no-baseline',
+        task: 'order',
+        started: 3,
+        ended: 4,
+        usage: 0,
+        turns: [{ ...turn, call: 3, contextMode: 'delta', promptBytes: 60, reported: null }],
+      },
+    )
+  })
+  s.db.exec('PRAGMA query_only=ON')
+  for (const text of [view(s, { task: 'order' }), report(s, s.get())]) {
+    assert.match(text, /CLI 报告用量（非账单）.*14 .*有逐轮实报 2\/3/)
+    assert.match(text, /输入 9.*输出 4.*缓存读 0.*推理 未报告/)
+    assert.match(text, /当前在途预留 1 回合 · 9,000 tokens/)
+    assert.match(text, /full 全量.*实发 900 B/)
+    assert.match(text, /delta 增量.*原量估算 906 B.*实发 126 B.*节省估算 780 B/)
+    assert.match(text, /引擎估算 输入 42 tokens.*CLI 实报 1 tokens/)
+    assert.match(text, /回合 3.*原量估算 未记录.*实发 60 B.*节省估算 未记录/)
+    assert.match(text, /CLI 实报 未报告/)
+    assert.match(text, /省略清单.*已投递邮件和 note/)
+    assert.match(text, /保真标记 同派工续会话/)
+  }
+  assert.deepEqual(s.get(), doc)
+})
+
+test('中文入口统一说明预算、压缩和三层确认边界', () => {
+  for (const file of [
+    'README.md',
+    'docs/architecture.md',
+    'docs/configuration.md',
+    'docs/troubleshooting.md',
+    'plugin/skills/orche/SKILL.md',
+    'plugin/skills/orche-view/SKILL.md',
+  ]) {
+    const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8')
+    for (const term of ['70%', '90%', 'UTF-8', '软停', 'ORCHE OK', 'ORCHE DECIDE', '根会话', '代批'])
+      assert.ok(text.includes(term), `${file} 缺少 ${term}`)
+    assert.match(text, /CLI 报告用量（非账单）/)
+    assert.match(text, /引擎估算/)
+  }
+})
+
 test('六页逐行分摊序列化预算，长行与省略的差异可按原协议续读', (t) => {
   const f = fixture(undefined, { pending: true })
   t.after(f.cleanup)

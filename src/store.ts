@@ -3,7 +3,48 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { alive, assert, atomic, clip, hash, location, mkdir, now, scrub, uid } from './common.ts'
 import type { Artifact, EventRow, Notice, Run, Task } from './types.ts'
-import { approvalText, cancelGates, expireGates } from './gates.ts'
+import { approvalText, cancelGates, expireGates, isPendingGate } from './gates.ts'
+
+export function dispatchUsage(d: Run['dispatches'][number]) {
+  return d.usage > 0 || d.turns?.some((turn) => turn.reported != null) ? d.usage : null
+}
+
+export function budgetUsage(r: Run) {
+  const cfg = r.plan.settings
+  const calls = Math.min(100, cfg.calls)
+  const tokens = Math.min(10000000, cfg.tokens)
+  const minutes = Math.min(720, cfg.minutes)
+  const elapsed = usedTime(r)
+  const reported =
+    r.tokens > 0 || r.dispatches.some((d) => d.turns?.some((turn) => turn.reported != null))
+      ? r.tokens
+      : null
+  const percent = (value: number | null, cap: number) =>
+    value !== null && Number.isFinite(value) && value >= 0 && cap > 0
+      ? Math.floor((value * 100) / cap)
+      : null
+  return {
+    calls,
+    tokens,
+    minutes,
+    elapsed,
+    reported,
+    percent: {
+      calls: percent(r.calls, calls),
+      tokens: percent(reported, tokens),
+      minutes: percent(elapsed, minutes * 60000),
+    },
+  }
+}
+
+// Keep offsets stable when masking a code in an older artifact.
+export function hideCodes(r: Run, text: string) {
+  for (const gate of [r.gate, ...(r.gates ?? [])]) {
+    if (gate && /^[0-9A-F]{12}$/.test(gate.code))
+      text = text.replace(new RegExp(gate.code, 'gi'), '·'.repeat(12))
+  }
+  return text
+}
 
 const pendingInput =
   "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type<>'note'"
@@ -43,6 +84,7 @@ export function canRecover(r: Run) {
   })
 }
 export function snapshot(r: Run) {
+  const pending = (r.gates ?? []).filter((g) => isPendingGate(r, g))
   return {
     id: r.id,
     state: r.state,
@@ -54,6 +96,10 @@ export function snapshot(r: Run) {
     done: r.tasks.filter((t) => t.state === 'done').length,
     running: r.tasks.filter((t) => t.state === 'running').map((t) => t.id),
     pending: ['pending', 'blocked', 'paused'].includes(r.state) ? 1 : 0,
+    budgetPercent: budgetUsage(r).percent,
+    budgetStop: r.budget?.stop?.kind,
+    pendingGates: pending.length,
+    gatesUntil: pending.length ? Math.min(...pending.map((g) => g.expires)) : undefined,
   }
 }
 /** One local database per canonical project. No command or path received from a worker is an SQL fragment. */
@@ -61,10 +107,19 @@ export class Store {
   readonly db: DatabaseSync
   readonly dir: string
   readonly project: string
-  constructor(project: string) {
+  static reader(project: string) {
+    if (fs.existsSync(path.join(location(project), 'orche.sqlite'))) return new Store(project, true)
+  }
+  constructor(project: string, readOnly = false) {
     this.project = project
-    this.dir = mkdir(location(project))
+    this.dir = location(project)
     const file = path.join(this.dir, 'orche.sqlite')
+    if (readOnly) {
+      this.db = new DatabaseSync(file, { readOnly: true, timeout: 5000 })
+      this.db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;')
+      return
+    }
+    mkdir(this.dir)
     this.db = new DatabaseSync(file, { timeout: 5000 })
     if (process.platform !== 'win32') fs.chmodSync(file, 0o600)
     this.db.exec(
@@ -216,9 +271,27 @@ export class Store {
       })
     } catch {}
   }
+  decisionHistory(run: string, task?: string) {
+    return this.db
+      .prepare(
+        "SELECT seq,time,task,type,text FROM events WHERE run=? AND type IN ('decision-ignored','decision-replay')" +
+          (task ? ' AND task=?' : '') +
+          ' ORDER BY seq DESC LIMIT 5',
+      )
+      .all(run, ...(task ? [task] : [])) as unknown as Pick<
+      EventRow,
+      'seq' | 'time' | 'task' | 'type' | 'text'
+    >[]
+  }
+  private logText(run: string, text: string) {
+    const clean = scrub(text)
+    return /[0-9A-F]{12}/.test(clean) ? hideCodes(this.get(run), clean) : clean
+  }
   event(run: string, type: string, text: string, opts: Notice = {}) {
     const id = opts.id ?? uid()
-    const clean = clip(scrub(text), 4800)
+    if (opts.id && /[0-9A-F]{12}/.test(id))
+      assert(hideCodes(this.get(run), id) === id, '消息编号不能包含确认码')
+    const clean = clip(this.logText(run, text), 4800)
     const a = [
       run,
       now(),
@@ -405,7 +478,7 @@ export class Store {
       first.sender === sender &&
       first.recipient === to &&
       (user || first.dispatch === dispatch) &&
-      first.text === clip(scrub(text), 4800)
+      first.text === clip(this.logText(run, text), 4800)
     )
       return first
     if (accepts && replyTo && !first) {
@@ -460,7 +533,7 @@ export class Store {
     }
   }
   artifact(run: string, t: Pick<Task, 'id' | 'dispatch'>, kind: string, content: string) {
-    const body = clip(scrub(content), 512 * 1024),
+    const body = clip(this.logText(run, content), 512 * 1024),
       id = 'a' + uid(6)
     this.db
       .prepare(
