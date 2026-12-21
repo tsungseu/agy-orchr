@@ -2,7 +2,19 @@ import { spawn } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import { alive, assert, dataRoot, errorText, hash, key, now, pluginRoot, real, uid } from './common.ts'
+import { exactProject, nearest } from './common.ts'
 import { checkTree, dirty, head, treePath } from './git.ts'
+import {
+  approvalText,
+  blockTaskGate,
+  gateReason,
+  hasWork,
+  held,
+  isPendingGate,
+  requeue,
+  taskBatch,
+  wakeGated,
+} from './gates.ts'
 import { stage } from './plan.ts'
 import { canRecover, frozen, isTerminal } from './store.ts'
 import { exhausted, settleTurn } from './budget.ts'
@@ -98,16 +110,27 @@ export function consent(
     s.event(r.id, 'approved', '用户已确认冻结的方案 ' + r.hash.slice(0, 16), { sender: 'user' })
   })
 }
-export function launchWorker(s: Store, id: string) {
+export function launchWorker(s: Store, id: string, fromGate = false) {
   const nonce = uid(20)
-  s.edit(id, (r) => {
+  const claim = s.edit(id, (r) => {
     frozen(r)
+    if (
+      fromGate &&
+      (r.state !== 'running' ||
+        r.owner ||
+        !canRecover(r) ||
+        !hasWork(r) ||
+        budgetLocked(r) ||
+        r.qualityBlocked)
+    )
+      return
     assert(
       r.state === 'running' && !r.owner && r.dispatches.every((d) => d.ended),
       '已有执行进程、未结算派工或状态不允许启动',
     )
     r.owner = { pid: 0, nonce, heartbeat: now() }
   })
+  if (claim.owner?.nonce !== nonce) return
   let failure = ''
   try {
     const file = path.join(pluginRoot, 'runtime', 'worker.mjs')
@@ -159,33 +182,156 @@ function recover(s: Store, r: Run) {
       d.outcome = 'lost'
     }
   }
+  const permit = r.budget?.permit
+  // A failed preflight that already created the designated dispatch cannot transfer its permission.
+  if (permit && r.dispatches.some((d) => d.id === permit.dispatch)) delete r.budget!.permit
   for (const t of r.tasks) {
-    if (['running', 'failed', 'blocked'].includes(t.state)) {
-      t.state = 'queued'
-      delete t.error
-      delete t.ended
-      delete t.dispatch
-      delete t.inputClosed
-      if (t.session) delete t.session
-    }
+    if (held(r, t.id)) continue
+    if (['running', 'failed', 'blocked'].includes(t.state)) requeue(t)
   }
   s.event(r.id, 'recovery', '已核实没有存活的旧派工，使用已保存的任务和提交恢复')
 }
+function stopRun(s: Store, r: Run) {
+  delete r.gate
+  if (r.owner && (alive(r.owner.pid) || (!r.owner.pid && now() - r.owner.heartbeat < 20000)))
+    r.state = 'stopping'
+  else {
+    assert(canRecover(r), '后台已失联，仍有子进程或未知 PID。保留现场，不报告为已停止。')
+    recover(s, r)
+    r.state = 'stopped'
+    r.finished = now()
+    r.reason = '用户已停止，分支及证据保留'
+  }
+}
+
+export function decisionInput(payload: Json) {
+  if (
+    process.env.ORCHE_WORKER ||
+    payload.hookEventName !== 'PreInvocation' ||
+    typeof payload.cwd !== 'string' ||
+    !path.isAbsolute(payload.cwd) ||
+    typeof payload.conversationId !== 'string' ||
+    !payload.conversationId.trim() ||
+    payload.conversationId !== payload.rootConversationId ||
+    typeof payload.lastUserInput !== 'string' ||
+    payload.worker ||
+    payload.isSubagent ||
+    payload.isSynthetic ||
+    payload.isUser === false ||
+    [payload.role, payload.sender, payload.lastUserInputRole, payload.message?.role, payload.inputSource].some(
+      (v) => v !== undefined && v !== 'user',
+    )
+  )
+    return
+  const match = /^ORCHE DECIDE ([0-9A-F]{12}) ([a-z][a-z0-9-]{0,23})$/.exec(payload.lastUserInput)
+  if (match && match[0] === payload.lastUserInput) return { code: match[1], option: match[2] }
+}
+
+// This entry point accepts the original hook payload only. It is not an MCP control action.
+export function decide(s: Store, payload: Json) {
+  const command = decisionInput(payload)
+  assert(
+    command && key(nearest(exactProject(payload.cwd))) === key(s.project),
+    '决策必须来自当前项目主会话的单行用户输入',
+  )
+  const old = s.get()
+  let error = '',
+    wake = false,
+    replay = false
+  const run = s.edit(old.id, (r) => {
+    frozen(r)
+    assert(s.get().id === r.id, '项目当前运行已变化')
+    const g = r.gates?.find((x) => x.code === command.code)
+    const deny = (reason: string) => {
+      error = reason
+      s.event(r.id, 'decision-ignored', reason, {
+        sender: 'user',
+        task: g?.task,
+        dispatch: g?.dispatch,
+      })
+    }
+    if (!g) return deny('未找到当前运行的决策门')
+    if (g.status === 'approved' || g.status === 'rejected') {
+      if (g.choice !== command.option) return deny('决策冲突，已保留首次选择')
+      replay = true
+      return
+    }
+    if (g.status === 'expired') return deny('决策已过期，请停止并重新规划')
+    if (!isPendingGate(r, g)) return deny('决策门已取消、派工过期或冻结摘要不匹配')
+    const option = g.options.find((o) => o.id === command.option)
+    if (!option) return deny('选择不属于冻结的决策选项')
+    const reject = option.id === 'reject'
+    if (!reject) {
+      if (r.qualityBlocked || exhausted(r) || r.budget?.stop?.kind === 'hard')
+        return deny('质量或预算硬上限禁止放行')
+      if (head(s.project) !== r.plan.base) return deny('项目基线已变化，请停止并重新规划')
+    }
+    // The pending check, first choice, audit record and queue transition share the write lock.
+    if (g.status !== 'pending' || g.expires <= now()) return deny('决策已过期或已结算')
+    g.status = reject ? 'rejected' : 'approved'
+    g.choice = option.id
+    g.settled = now()
+    g.by = hash(payload.conversationId).slice(0, 18)
+    s.event(r.id, 'decision', g.question + ' · ' + option.id + ' · ' + option.label, {
+      sender: 'user',
+      task: g.task,
+      dispatch: g.dispatch,
+    })
+    if (g.kind === 'budget') {
+      if (reject) {
+        if (!canRecover(r) && (!r.owner || !alive(r.owner.pid))) {
+          r.state = 'stopping'
+          r.reason = '已请求停止，仍有派工进程存活或 PID 未确认'
+        } else stopRun(s, r)
+        return
+      }
+      const state = r.budget!
+      const stop = state.stop!
+      assert(option.id === 'once' && stop.ticket && !state.permit, '预算单次放行已失效')
+      state.permit = { task: g.task, dispatch: stop.ticket, digest: g.digest, stop }
+      delete state.stop
+    } else {
+      if (reject) {
+        blockTaskGate(r, g)
+        return
+      }
+      const batch = taskBatch(r, g)
+      if (batch.some((x) => x.status !== 'approved')) return
+      const t = r.tasks.find((x) => x.id === g.task)!
+      const decisions = batch.map((x) => {
+        const selected = x.options.find((o) => o.id === x.choice)!
+        return { question: x.question, decision: selected.id + ' · ' + selected.label }
+      })
+      t.settledDecisions = [...(t.settledDecisions ?? []), ...decisions]
+      requeue(t)
+    }
+    if (
+      (r.state !== 'running' && !(r.state === 'blocked' && r.gateWait)) ||
+      budgetLocked(r) ||
+      r.qualityBlocked ||
+      !canRecover(r) ||
+      (r.owner?.pid === 0 && now() - r.owner.heartbeat <= 20000)
+    )
+      return
+    if (r.owner) {
+      if (r.tasks.some((t) => t.state === 'blocked' && t.result?.kind === 'question')) return
+      recover(s, r)
+    }
+    wakeGated(s, r)
+    wake = r.state === 'running' && !r.owner && hasWork(r) && !budgetLocked(r)
+  })
+  // Committing the audit before rejecting prevents a conflicting replay from erasing its own evidence.
+  assert(!error, error)
+  return { run, wake, replay }
+}
+
 export function control(s: Store, action: string, id?: string, start = true) {
   const old = s.get(id)
+  let denied = ''
   const r = s.edit(old.id, (r) => {
     assert(!isTerminal(r), '已结束，不能再次执行')
     if (action === 'stop') {
-      delete r.gate
-      if (r.owner && (alive(r.owner.pid) || (!r.owner.pid && now() - r.owner.heartbeat < 20000)))
-        r.state = 'stopping'
-      else {
-        assert(canRecover(r), '后台已失联，仍有子进程或未知 PID。保留现场，不报告为已停止。')
-        recover(s, r)
-        r.state = 'stopped'
-        r.finished = now()
-        r.reason = '用户已停止，分支及证据保留'
-      }
+      stopRun(s, r)
     } else if (action === 'pause') {
       assert(r.state === 'running', '只能暂停运行中的任务')
       r.state = 'pausing'
@@ -217,8 +363,10 @@ export function control(s: Store, action: string, id?: string, start = true) {
       assert(['paused', 'blocked', 'running', 'pausing'].includes(r.state), '当前状态无法恢复')
       assert(!r.owner || !alive(r.owner.pid), '后台仍在运行，请等待当前任务到达安全边界')
       const legacyQuality = !r.budget && /^\s*质量检查未通过/m.test(r.reason ?? '')
-      if (budgetLocked(r) || r.qualityBlocked || legacyQuality)
-        throw new Error('验收未通过、预算已用尽或预算软停。不能通过恢复绕过限制。')
+      if (budgetLocked(r) || r.qualityBlocked || legacyQuality) {
+        denied = '验收未通过、预算已用尽或预算软停。不能通过恢复绕过限制。'
+        return
+      }
       for (const t of r.tasks.filter((t) => t.result?.kind === 'question' && t.state === 'blocked')) {
         assert(
           !s.questions(r.id, t.id, 1).length && s.hasPendingReply(r.id, t.id),
@@ -226,17 +374,26 @@ export function control(s: Store, action: string, id?: string, start = true) {
         )
       }
       recover(s, r)
+      if (r.tasks.some((t) => held(r, t.id)) && !hasWork(r)) {
+        r.state = 'blocked'
+        r.gateWait = true
+        denied = r.reason = gateReason(r)
+        return
+      }
       r.state = 'running'
+      delete r.gateWait
       delete r.reason
     } else throw new Error('仅支持 pause / resume / stop / reverify')
     s.event(r.id, 'control', action, { sender: 'user', to: 'engine' })
   })
+  assert(!denied, denied)
   if (start && action === 'resume') launchWorker(s, r.id)
   return s.get(r.id)
 }
 export function sendMessage(s: Store, input: Json) {
   const text = cleanData(input.body, '消息', 3200),
     task = cleanData(input.task, '任务编号', 28)
+  assert(input.type !== 'approve' && !approvalText(text), '普通消息不能代替用户审批')
   const id = input.messageId ? cleanData(input.messageId, 'messageId', 72) : uid()
   assert(/^[A-Za-z0-9_-]+$/.test(id), '消息编号格式错误')
   let error = '问题编号不在当前任务或已经答复'
@@ -266,6 +423,7 @@ export function sendMessage(s: Store, input: Json) {
       ['queued', 'running', 'blocked', 'failed'].includes(t.state) &&
       !(t.state === 'running' && t.inputClosed)
     const pending = input.replyTo ? [] : s.questions(r.id, t.id, 2)
+    assert(pending.length < 2, '存在多个待答问题，请明确指定 replyTo')
     const replyTo = input.replyTo
       ? cleanData(input.replyTo, '问题编号', 72)
       : pending.length === 1

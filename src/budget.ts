@@ -1,5 +1,6 @@
 import { assert, now } from './common.ts'
 import { usedTime } from './store.ts'
+import { permittedGate } from './gates.ts'
 import type { BudgetForecast, BudgetStop, Dispatch, Run, Task, TokenUsage } from './types.ts'
 
 const exhaustedText = '预算已用尽，请检查用量并重新确认后续方案'
@@ -155,6 +156,11 @@ export function admit(r: Run, task: Task, promptBytes = 0): BudgetForecast | und
     return
   }
   const f = forecast(r, task, promptBytes)
+  if (r.budget?.permit) {
+    if (r.budget.permit.task !== task.id) return
+    assert(permittedGate(r, task), '预算单次放行与待发回合不匹配或已失效')
+    return f
+  }
   // Permit the first observation even for a very small plan. Hard limits always win.
   if (!r.calls && !r.tokens && !f.inFlightTokens && f.previousTokens === undefined) return f
   const cap = limits(r)
@@ -181,6 +187,15 @@ export function reserveTurn(r: Run, task: Task, d: Dispatch, promptBytes: number
   const estimate = admit(r, task, promptBytes)
   if (!estimate) return
   const timeout = budget(r, true)
+  if (r.budget?.permit) {
+    const gate = permittedGate(r, task)
+    assert(
+      gate && !last && r.budget.permit.dispatch === d.id && r.dispatches.includes(d),
+      '预算放行只能用于绑定的派工首轮',
+    )
+    gate.used = now()
+    delete r.budget.permit
+  }
   // The call is charged here once. Only its outstanding token estimate remains reserved.
   const call = ++r.calls
   const turns = (d.turns ??= [])
