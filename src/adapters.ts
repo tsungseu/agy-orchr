@@ -419,7 +419,7 @@ function codex(q: Invocation, io: Channel, totals: Map<string, TokenUsage>): Ret
         source = r.modelProvider
         thread = r.thread.id
         assert(model && thread, 'Codex 没有返回 thread 或 model')
-        base = q.session === thread ? totals.get(thread) ?? null : undefined
+        base = q.session === thread ? (totals.get(thread) ?? null) : undefined
         if (base === undefined) totals.delete(thread)
         checkModel(model, q.spec.model)
         assert(!source || q.spec.source.split(' · ')[0] === source, 'Codex 返回了未授权服务 ' + source)

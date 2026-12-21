@@ -97,10 +97,7 @@ function budgetLines(r: Run) {
   if (b.reported !== null)
     lines.push('  按实报计算的余量  ' + count(b.tokens - b.reported) + ' tokens，未扣预留')
   const active = turns.filter((v) => v.ended === undefined)
-  const outstanding = active.reduce(
-    (sum, v) => sum + Math.max(0, v.estimate - (v.reported?.total ?? 0)),
-    0,
-  )
+  const outstanding = active.reduce((sum, v) => sum + Math.max(0, v.estimate - (v.reported?.total ?? 0)), 0)
   const models = r.tasks.filter((t) => t.kind !== 'plan' && !localKinds.includes(t.kind))
   const candidate =
     models.find((t) => t.id === (stop?.task ?? r.budget?.permit?.task)) ??
@@ -343,7 +340,12 @@ function nextStep(s: Store, r: Run) {
     return r.gates?.some((g) => g.kind === 'budget' && isPendingGate(r, g))
       ? '预算软停，请在根会话选择原上限内单次放行或停止。普通恢复不能放行。'
       : '预算软停且没有有效运行门，请核对进程并停止后重新规划。'
-  if (r.gates?.some((g) => g.status === 'expired' || g.status === 'rejected' || (g.status === 'pending' && g.expires <= now())))
+  if (
+    r.gates?.some(
+      (g) =>
+        g.status === 'expired' || g.status === 'rejected' || (g.status === 'pending' && g.expires <= now()),
+    )
+  )
     return '决策已拒绝或过期，请用 /orche stop 停止后重新规划。'
   if (r.gates?.some((g) => g.status === 'pending'))
     return '请用 /orche-view 核对待决门。末门同意后目标任务才可重排，暂停状态仍需人工恢复。'
@@ -382,7 +384,12 @@ function nextStep(s: Store, r: Run) {
 }
 export function view(s: Store, input: Json = {}) {
   if (input.list)
-    return s.all(40).map((r) => hideCodes(r, scrub(headline(r)))).join('\n') || '本项目暂无运行。'
+    return (
+      s
+        .all(40)
+        .map((r) => hideCodes(r, scrub(headline(r))))
+        .join('\n') || '本项目暂无运行。'
+    )
   const r = s.maybe(input.run)
   if (!r) return '本项目没有找到运行，使用 /orche 加目标开始。'
   if (input.artifact) {
