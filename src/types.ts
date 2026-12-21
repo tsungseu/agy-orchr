@@ -83,6 +83,7 @@ export interface Task extends Job {
   diff?: string
   session?: string
   inputClosed?: boolean
+  settledDecisions?: { question: string; decision: string }[]
   testedCommit?: string
   testResults?: { id: string; exit: number; passed: boolean }[]
 }
@@ -101,6 +102,11 @@ export interface ModelTurn {
   ended?: number
   estimate: number
   durationEstimate: number
+  contextMode?: 'full' | 'delta'
+  // Confirmed UTF-8 application payloads, excluding CLI protocol framing.
+  promptBytes?: number
+  steerBytes?: number
+  estimatedInputTokens?: number
   reported: TokenUsage | null
 }
 export interface BudgetForecast {

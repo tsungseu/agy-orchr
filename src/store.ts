@@ -293,20 +293,35 @@ export class Store {
       delivered = rows[0]?.delivered ?? 0
     return { total, notes, delivered, saved: total - delivered, critical: total - notes, rows }
   }
-  inbox(run: string, task: string, dispatch = '') {
-    // New inputs take precedence over context already seen by this dispatch.
+  inbox(run: string, task: string, dispatch = '', detectOverflow = false) {
+    // Only callers holding a live continuation supply a dispatch. Cold starts replay deliveries.
+    const unseen = " AND (?='' OR receipt='saved' OR coalesce(receivedBy,'')<>?)"
+    const limit = detectOverflow ? 51 : 50
     const rows = this.db
-      .prepare(pendingInput + " ORDER BY (receipt='delivered' AND receivedBy=?),seq LIMIT 50")
-      .all(run, task, dispatch) as unknown as EventRow[]
-    if (rows.length < 50) {
+      .prepare(pendingInput + unseen + ' ORDER BY seq LIMIT ?')
+      .all(run, task, dispatch, dispatch, limit) as unknown as EventRow[]
+    if (rows.length < limit) {
       const notes = this.db
         .prepare(
-          "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type='note' ORDER BY seq LIMIT ?",
+          "SELECT * FROM events WHERE run=? AND recipient=? AND receipt IN ('saved','delivered') AND type='note'" +
+            unseen +
+            ' ORDER BY seq LIMIT ?',
         )
-        .all(run, task, 50 - rows.length) as unknown as EventRow[]
+        .all(run, task, dispatch, dispatch, limit - rows.length) as unknown as EventRow[]
       rows.push(...notes)
     }
     return rows
+  }
+  pastCorrections(run: string, task: string) {
+    // Recover legacy acknowledgements without changing their receipt or exposing another task's mail.
+    return this.db
+      .prepare(
+        `SELECT a.id,a.type,a.text AS body,a.replyTo,q.text AS question
+           FROM events a LEFT JOIN events q ON q.type='question' AND ${linkedReply}
+          WHERE a.run=? AND a.recipient=? AND a.sender='user' AND a.receipt='processed'
+            AND a.type IN ('send','reply') ORDER BY a.seq LIMIT 51`,
+      )
+      .all(run, task)
   }
   savedInputs(run: string, task: string) {
     return this.db
@@ -315,7 +330,7 @@ export class Store {
   }
   hasNewInput(run: string, task: string, dispatch: string) {
     return !!this.db
-      .prepare(pendingInput + " AND (receipt='saved' OR receivedBy<>?) LIMIT 1")
+      .prepare(pendingInput + " AND (receipt='saved' OR coalesce(receivedBy,'')<>?) LIMIT 1")
       .get(run, task, dispatch)
   }
   question(run: string, id: string) {
