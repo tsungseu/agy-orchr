@@ -42,12 +42,16 @@ function hook(input, worker = false) {
     PLUGIN_ROOT: process.env.PLUGIN_ROOT,
     ORCHE_WORKER: worker ? '1' : undefined,
   }
-  const result = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(root, 'src', 'hook.ts')], {
-    input: JSON.stringify(input),
-    encoding: 'utf8',
-    windowsHide: true,
-    env,
-  })
+  const result = execFileSync(
+    process.execPath,
+    ['--disable-warning=ExperimentalWarning', path.join(root, 'src', 'hook.ts')],
+    {
+      input: JSON.stringify(input),
+      encoding: 'utf8',
+      windowsHide: true,
+      env,
+    },
+  )
   return JSON.parse(result)
 }
 
@@ -63,6 +67,30 @@ async function paused(t, count = 1) {
   assert.equal(end.gates.length, count)
   return f
 }
+
+test('确认码大小写变体在事件与证据落库前脱敏，消息编号拒收且不误伤其他编号', (t) => {
+  const f = fixture(undefined, { pending: true })
+  t.after(f.cleanup)
+  const { s, r } = f
+  s.edit(r.id, (run) => {
+    run.gate.code = 'ABCDEF123456'
+  })
+  const mask = '·'.repeat(12)
+  for (const code of ['abcdef123456', 'aBcDeF123456', 'ABCDEF123456']) {
+    const text = `引用 ${code} / ${code}`
+    const expected = `引用 ${mask} / ${mask}`
+    assert.equal(s.event(r.id, 'note', text).text, expected)
+    const ref = s.artifact(r.id, { id: 'plan' }, 'test', text)
+    assert.equal(s.read(r.id, ref), expected)
+    const id = 'msg-' + code
+    assert.throws(() => s.event(r.id, 'send', '普通内容', { id }), /消息编号不能包含确认码/)
+    assert.ok(!s.events(r.id, 0, -1).some((e) => e.id === id))
+  }
+  const other = 'fedcba654321'
+  const row = s.event(r.id, 'note', other, { id: other })
+  assert.equal(row.id, other)
+  assert.equal(row.text, other)
+})
 
 test('普通审批与补验过期时只读隐藏确认码，报告及时间线不提供授权语', async (t) => {
   const { view, report } = await import('../src/view.ts')
@@ -164,10 +192,22 @@ test('运行级软停门只显示绑定的一次放行和停止，持久化内�
 test('seven keys, fixed data choices, no approval message or MCP tool', async (t) => {
   const f = setup(t)
   const target = task(f.s.get())
-  assert.deepEqual(resultSchema.required, ['kind', 'summary', 'verdict', 'edits', 'findings', 'reads', 'messages'])
+  assert.deepEqual(resultSchema.required, [
+    'kind',
+    'summary',
+    'verdict',
+    'edits',
+    'findings',
+    'reads',
+    'messages',
+  ])
   assert.equal(resultSchema.additionalProperties, false)
   assert.deepEqual(resultSchema.properties.kind.enum, ['result', 'inspect', 'question', 'decision'])
-  assert.deepEqual(resultSchema.properties.messages.items.properties.type.enum, ['question', 'note', 'reply'])
+  assert.deepEqual(resultSchema.properties.messages.items.properties.type.enum, [
+    'question',
+    'note',
+    'reply',
+  ])
   assert.equal(resultFor(request(3), target).messages.length, 3)
   const message = request().messages[0]
   for (const patch of [
@@ -333,9 +373,15 @@ test('strict PreInvocation is the only decision channel and a manual pause is pr
     { inputSource: 'mcp' },
     { worker: true },
     { lastUserInput: [line] },
-    ...[' ' + line, line + ' ', line + '\n', 'quoted ' + line, line + '\n' + line, line.toLowerCase(), line.replace('DECIDE ', 'DECIDE  ')].map(
-      (lastUserInput) => ({ lastUserInput }),
-    ),
+    ...[
+      ' ' + line,
+      line + ' ',
+      line + '\n',
+      'quoted ' + line,
+      line + '\n' + line,
+      line.toLowerCase(),
+      line.replace('DECIDE ', 'DECIDE  '),
+    ].map((lastUserInput) => ({ lastUserInput })),
   ]) {
     assert.equal(decisionInput({ ...input, ...diff }), undefined)
     assert.throws(() => decide(s, { ...input, ...diff }))
@@ -366,12 +412,24 @@ test('stale dispatch, lease, frozen options and failed audit cannot release the 
   const original = s.get()
   const [g] = original.gates
   for (const alter of [
-    (run) => { task(run).dispatch = 'old' },
-    (run) => { run.dispatches[0].retired = true },
-    (run) => { run.dispatches[0].leaseTag = 'wrong' },
-    (run) => { run.gates[0].run = 'another' },
-    (run) => { run.gates[0].options[0].label = '变更选项' },
-    (run) => { run.gates.pop() },
+    (run) => {
+      task(run).dispatch = 'old'
+    },
+    (run) => {
+      run.dispatches[0].retired = true
+    },
+    (run) => {
+      run.dispatches[0].leaseTag = 'wrong'
+    },
+    (run) => {
+      run.gates[0].run = 'another'
+    },
+    (run) => {
+      run.gates[0].options[0].label = '变更选项'
+    },
+    (run) => {
+      run.gates.pop()
+    },
   ]) {
     s.edit(r.id, alter)
     assert.throws(() => choose(f, g, 'minimal'), /派工|摘要/)
@@ -386,7 +444,10 @@ test('stale dispatch, lease, frozen options and failed audit cannot release the 
   s.db.exec('DROP TRIGGER fail_decision')
   choose(f, g, 'minimal')
   const stopped = control(s, 'stop', r.id, false)
-  assert.deepEqual(stopped.gates.map((x) => x.status), ['approved', 'cancelled'])
+  assert.deepEqual(
+    stopped.gates.map((x) => x.status),
+    ['approved', 'cancelled'],
+  )
   assert.equal(task(stopped).settledDecisions, undefined)
   assert.throws(() => choose(f, original.gates[1], 'by-file'))
 })
@@ -398,7 +459,9 @@ for (const outcome of ['rejected', 'expired']) {
     const [a, b, c] = s.get().gates
     choose(f, a, 'minimal')
     if (outcome === 'expired') {
-      const stale = s.edit(r.id, (run) => { run.gates[1].expires = Date.now() - 1 })
+      const stale = s.edit(r.id, (run) => {
+        run.gates[1].expires = Date.now() - 1
+      })
       assert.equal(isPendingGate(stale, stale.gates[1]), false)
       assert.throws(() => choose(f, b, 'by-file'), /过期/)
     } else {
@@ -408,11 +471,17 @@ for (const outcome of ['rejected', 'expired']) {
     }
     assert.throws(() => choose(f, c, 'brief'))
     const blocked = s.get()
-    assert.deepEqual(blocked.gates.map((g) => g.status), ['approved', outcome, 'cancelled'])
+    assert.deepEqual(
+      blocked.gates.map((g) => g.status),
+      ['approved', outcome, 'cancelled'],
+    )
     assert.ok(held(blocked, 'order'))
     assert.equal(task(blocked).settledDecisions, undefined)
     const resumed = control(s, 'resume', r.id, false)
-    assert.deepEqual(readyTasks(resumed).map((x) => x.id), ['stock'])
+    assert.deepEqual(
+      readyTasks(resumed).map((x) => x.id),
+      ['stock'],
+    )
     const seen = []
     const end = await engine(s, r.id, (id) => {
       seen.push(id)
@@ -446,7 +515,9 @@ test('dead owner recovery preserves pending gates and unknown PID prevents a sec
   })
   assert.equal(choose(f, g, 'minimal').wake, false)
   assert.throws(() => control(s, 'resume', r.id, false), /PID/)
-  s.edit(r.id, (run) => { run.dispatches.at(-1).pid = 199999999 })
+  s.edit(r.id, (run) => {
+    run.dispatches.at(-1).pid = 199999999
+  })
   assert.equal(control(s, 'resume', r.id, false).state, 'running')
   assert.equal(s.get().dispatches.at(-1).outcome, 'lost')
 })
@@ -460,7 +531,10 @@ test('budget permission survives preview, binds one future call and cannot cross
   assert.equal(gate.task, 'stock')
   assert.ok(isPendingGate(waiting, gate))
   assert.equal(gate.call, 2)
-  assert.deepEqual(gate.options.map((o) => o.id), ['once', 'reject'])
+  assert.deepEqual(
+    gate.options.map((o) => o.id),
+    ['once', 'reject'],
+  )
   assert.throws(() => control(s, 'resume', r.id, false), /预算/)
   assert.throws(() => choose(f, gate, 'minimal'), /选项/)
   const accepted = choose(f, gate, 'once')
@@ -474,10 +548,18 @@ test('budget permission survives preview, binds one future call and cannot cross
   assert.deepEqual(preview.budget.permit, permit)
   assert.equal(preview.calls, 1)
   for (const alter of [
-    (v) => { v.calls++ },
-    (v) => { v.budget.permit.stop.at++ },
-    (v) => { v.budget.permit.dispatch = 'substituted' },
-    (v) => { v.gates[0].choice = 'reject' },
+    (v) => {
+      v.calls++
+    },
+    (v) => {
+      v.budget.permit.stop.at++
+    },
+    (v) => {
+      v.budget.permit.dispatch = 'substituted'
+    },
+    (v) => {
+      v.gates[0].choice = 'reject'
+    },
   ]) {
     const copy = structuredClone(preview)
     alter(copy)

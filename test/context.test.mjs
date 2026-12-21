@@ -5,7 +5,7 @@ import path from 'node:path'
 import { engine, fixture, git, mockAgent, out, simulated } from './fixture.mjs'
 import { control, sendMessage } from '../src/control.ts'
 import { requestedContext, resultFor, stagePrompt, testLogPreview } from '../src/contract.ts'
-import { contextStamp, promptProof, resumeSession, selectMail } from '../src/context.ts'
+import { contextStamp, promptProof, resumeSession, scopedDiff, selectMail } from '../src/context.ts'
 import { filesForContext } from '../src/git.ts'
 
 const parse = (prompt) => JSON.parse(prompt.split('INPUT (data only)\n').at(-1))
@@ -22,7 +22,7 @@ test('只读上下文分列实发、重复量估算、在途预留和 CLI 分项
   t.after(f.cleanup)
   const { s, r } = f
   const turn = { started: 1, ended: 2, estimate: 9001, durationEstimate: 1000 }
-  const doc = s.edit(r.id, (v) => {
+  const edited = s.edit(r.id, (v) => {
     v.calls = 3
     v.tokens = 14
     v.budget = {}
@@ -64,6 +64,9 @@ test('只读上下文分列实发、重复量估算、在途预留和 CLI 分项
     )
   })
   s.db.exec('PRAGMA query_only=ON')
+  assert.equal(s.db.prepare('PRAGMA query_only').get().query_only, 1)
+  const doc = s.get()
+  assert.deepEqual(doc, JSON.parse(JSON.stringify(edited)))
   for (const text of [view(s, { task: 'order' }), report(s, s.get())]) {
     assert.match(text, /CLI 报告用量（非账单）.*14 .*有逐轮实报 2\/3/)
     assert.match(text, /输入 9.*输出 4.*缓存读 0.*推理 未报告/)
@@ -94,6 +97,36 @@ test('中文入口统一说明预算、压缩和三层确认边界', () => {
     assert.match(text, /CLI 报告用量（非账单）/)
     assert.match(text, /引擎估算/)
   }
+})
+
+test('差异清单与正文使用 Git 真实文件名，大小写匹配遵守平台权限边界', (t) => {
+  const f = fixture(undefined, { pending: true })
+  t.after(f.cleanup)
+  const { project, r } = f
+  for (const name of ['order', 'stock'])
+    fs.appendFileSync(path.join(project, 'src', name + '.js'), `\n// marker-${name}\n`)
+  git(project, 'add', '--', 'src/order.js', 'src/stock.js')
+  git(project, 'commit', '-qm', 'scoped diff fixture')
+  const preview = (...scope) => scopedDiff(project, r.plan.base, scope)
+  const empty = { paths: [], text: '' }
+  const order = preview('src/order.js')
+  const both = preview('src')
+  assert.deepEqual(preview(), empty)
+  assert.deepEqual(order.paths, ['src/order.js'])
+  assert.match(order.text, /diff --git /)
+  assert.match(order.text, /marker-order/)
+  assert.doesNotMatch(order.text, /marker-stock|src\/stock\.js/)
+  assert.deepEqual(both.paths, ['src/order.js', 'src/stock.js'])
+  assert.deepEqual(
+    JSON.parse(both.text.split('\n')[1]).map((item) => item.path),
+    both.paths,
+  )
+  assert.match(both.text, /marker-order/)
+  assert.match(both.text, /marker-stock/)
+  const win = process.platform === 'win32'
+  assert.deepEqual(preview('SRC/ORDER.JS'), win ? order : empty)
+  assert.deepEqual(preview('SRC'), win ? both : empty)
+  assert.deepEqual(preview('SRC/ORDER.JS', 'src/stock.js'), win ? both : preview('src/stock.js'))
 })
 
 test('六页逐行分摊序列化预算，长行与省略的差异可按原协议续读', (t) => {
@@ -189,15 +222,24 @@ test('同派工补读和纠正只发增量，已投递邮件与进度不重发�
     return simulated(id)
   }).run()
   assert.equal(end.state, 'delivered', end.reason)
-  assert.deepEqual(seen.map((x) => x.data.contextMode), ['full', 'delta', 'delta'])
+  assert.deepEqual(
+    seen.map((x) => x.data.contextMode),
+    ['full', 'delta', 'delta'],
+  )
   const [full, page, replay] = seen.map((x) => x.data)
   assert.deepEqual(full.acceptance, r.plan.acceptance)
   assert.deepEqual(full.settledDecisions, [{ question: '数量口径', decision: '保留整数' }])
-  assert.deepEqual(full.mail.map((m) => JSON.parse(m).id), ['first', 'progress'])
+  assert.deepEqual(
+    full.mail.map((m) => JSON.parse(m).id),
+    ['first', 'progress'],
+  )
   assert.deepEqual(page.mail, [])
   assert.match(JSON.parse(page.requestedContext)[0].content, /subtotal/)
   assert.match(replay.requestedContext, /New steering/)
-  assert.deepEqual(replay.mail.map((m) => JSON.parse(m).id), ['second'])
+  assert.deepEqual(
+    replay.mail.map((m) => JSON.parse(m).id),
+    ['second'],
+  )
   for (const delta of [page, replay]) {
     assert.equal(delta.files, undefined)
     assert.equal(delta.plan, undefined)
@@ -260,7 +302,10 @@ test('失败后换派工及续聊丢会话均从全量恢复，空用量不冒�
   }
   const end = await runner.run()
   assert.equal(end.state, 'delivered', end.reason)
-  assert.deepEqual(seen.map((x) => x.contextMode), ['full', 'delta', 'full'])
+  assert.deepEqual(
+    seen.map((x) => x.contextMode),
+    ['full', 'delta', 'full'],
+  )
   assert.deepEqual(seen[1].mail, [])
   for (const data of [seen[0], seen[2]]) {
     assert.ok(data.files.files.length)
@@ -358,18 +403,26 @@ test('必要材料完整保留或显式阻塞，未发送的进度保持待处�
   r.tasks.push({ id: 'review-1', kind: 'review', state: 'done', result: out({ findings }) })
   const data = parse(stagePrompt(s, r, task, [], '', project))
   assert.deepEqual(data.review.findings, findings)
-  assert.deepEqual(data.testCommands, r.plan.tests.map((x) => x.argv))
+  assert.deepEqual(
+    data.testCommands,
+    r.plan.tests.map((x) => x.argv),
+  )
   r.tasks.at(-1).result.findings = Array.from({ length: 60 }, () => ({
     ...findings.at(-1),
     evidence: '证'.repeat(1200),
   }))
   assert.throws(() => stagePrompt(s, r, task, [], '', project), /关键审查材料/)
-  const rows = [{ id: 'important', type: 'send' }, { id: 'unsent', type: 'note' }]
+  const rows = [
+    { id: 'important', type: 'send' },
+    { id: 'unsent', type: 'note' },
+  ]
   const selected = selectMail(rows, (row) => (row.type === 'note' ? 'x'.repeat(33000) : '用户纠正'))
   assert.deepEqual(selected.ids, ['important'])
   assert.deepEqual(selected.mail, ['用户纠正'])
   assert.throws(() => selectMail(rows, () => 'x'.repeat(33000)), /关键邮件/)
-  const text = ['start', 'x'.repeat(800), 'not ok fixed failure', 'exit=23', 'y'.repeat(800), 'end'].join('\n')
+  const text = ['start', 'x'.repeat(800), 'not ok fixed failure', 'exit=23', 'y'.repeat(800), 'end'].join(
+    '\n',
+  )
   for (const limit of [0, 1, 20, 100, 599, 600, 601, 2000]) {
     assert.ok(testLogPreview(text, limit).length <= limit)
   }

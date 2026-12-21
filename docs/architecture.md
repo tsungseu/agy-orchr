@@ -93,6 +93,9 @@ processed  非问题邮件随成功提交或只读完成落库，问题随有效
 | `api.ts`、`mcp.ts`、`hook.ts` | 9 个工具的输入结构、MCP 协议、主会话确认 |
 | `plan.ts`、`policy.ts`、`control.ts` | 自动路由、范围、命令、审批与人工控制 |
 | `worker.ts`、`engine.ts`、`store.ts` | 后台生命周期、调度、租约、SQLite 与快照 |
+| `budget.ts` | 预算预警、调用准入、并发预留与尾部保护 |
+| `context.ts` | 续会话校验、邮件筛选、补读与差异分页 |
+| `gates.ts` | 任务决策门、运行级预算门、派工绑定与过期处理 |
 | `process.ts`、`adapters.ts`、`contract.ts` | 执行器发现、外部协议、结构化回包与交接 |
 | `git.ts`、`execute.ts` | 工作树、提交、合并、证据与测试 |
 | `view.ts`、`line.ts`、`status.ts` | 驾驶舱、报告、状态栏 |
