@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "orche": {
+    "orchr": {
       "command": "node",
       "cwd": "${PLUGIN_DATA}",
       "args": [
@@ -8,7 +8,7 @@
         "${PLUGIN_ROOT}/runtime/mcp.mjs"
       ],
       "tools": {
-        "orche_view": {
+        "orchr_view": {
           "eager": true
         }
       }

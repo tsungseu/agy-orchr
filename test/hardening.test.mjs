@@ -6,13 +6,112 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'orche-evidence-')))
+function directoryId(folder) {
+  const stat = fs.lstatSync(folder, { bigint: true })
+  assert.ok(stat.isDirectory() && !stat.isSymbolicLink(), '测试目录类型异常 ' + folder)
+  assert.equal(fs.realpathSync.native(folder), folder, '测试目录路径重定向 ' + folder)
+  assert.notEqual(stat.ino, 0n, '无法核实测试目录身份')
+  return `${stat.dev}:${stat.ino}`
+}
+
+function targetsFolder(error, folder) {
+  return error.path === folder || error.path === path.toNamespacedPath(folder)
+}
+
+function verifyId(folder, id, waited) {
+  try {
+    assert.equal(directoryId(folder), id, '临时目录身份已变化 ' + folder)
+    return true
+  } catch (error) {
+    const missing = error.code === 'ENOENT' && error.syscall === 'lstat' && targetsFolder(error, folder)
+    if (waited && missing) return false
+    throw error
+  }
+}
+
+function temporary(root, prefix) {
+  const parent = fs.realpathSync.native(root)
+  const parentId = directoryId(parent)
+  const folder = fs.mkdtempSync(path.join(parent, prefix))
+  const id = directoryId(folder)
+  function verify(waited = false) {
+    assert.equal(path.dirname(folder), fs.realpathSync.native(root))
+    assert.equal(directoryId(parent), parentId, '临时目录的父目录身份已变化 ' + parent)
+    assert.ok(path.basename(folder).startsWith(prefix))
+    return verifyId(folder, id, waited)
+  }
+  return { folder, verify }
+}
+
+function retryableRemoval(folder, failure, source) {
+  if (source !== 'git') {
+    return (
+      ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(failure?.code) &&
+      (failure.syscall === 'rmdir' || (source === 'rm' && failure.syscall === 'rm')) &&
+      targetsFolder(failure, folder)
+    )
+  }
+  if (
+    !Number.isInteger(failure?.status) ||
+    failure.status === 0 ||
+    failure.signal ||
+    failure.code ||
+    failure.stdout?.length ||
+    typeof failure.stderr !== 'string'
+  ) {
+    return false
+  }
+  const match =
+    /^error: failed to delete '([^\r\n]+)': (?:Permission denied|Directory not empty|Device or resource busy|Operation not permitted|Access is denied\.?)(?:\r?\n)?$/.exec(
+      failure.stderr,
+    )
+  return match?.[1].replaceAll('/', path.sep) === folder
+}
+
+const removalIO = {
+  platform: process.platform,
+  entries: fs.readdirSync,
+  rmdir: fs.rmdirSync,
+  wait(attempt) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * attempt)
+  },
+}
+
+function removeEmpty(folder, verify, failure, source = 'rm', io = removalIO) {
+  const first = failure === undefined && source !== 'git' ? 0 : 1
+  let waited = false
+  for (let attempt = first; attempt <= 3; attempt++) {
+    if (attempt > 0) {
+      if (io.platform !== 'win32' || !retryableRemoval(folder, failure, source)) throw failure
+      // 挂起删除的子项仍可能被列出。先核实归属和注销，退避后再判空。
+      if (verify(waited) === false) return
+      io.wait(attempt)
+      waited = true
+    }
+    if (verify(waited) === false) return
+    if (io.entries(folder).length) {
+      if (!waited) throw Error('保留非空测试目录 ' + folder)
+      continue
+    }
+    if (verify(waited) === false) return
+    try {
+      io.rmdir(folder)
+      return
+    } catch (error) {
+      failure = error
+      source = 'rmdir'
+    }
+  }
+  throw failure
+}
+
+const { folder: dir, verify: verifyDir } = temporary(os.tmpdir(), 'orchr-evidence-')
 process.env.PLUGIN_DATA = path.join(dir, 'private')
 process.env.PLUGIN_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const { Engine } = await import('../src/engine.ts')
 const { executionEvidence, stagePrompt } = await import('../src/contract.ts')
 const { reviewCycle } = await import('../src/plan.ts')
-const { hash } = await import('../src/common.ts')
+const { hash, minimalEnv } = await import('../src/common.ts')
 const { treeBase } = await import('../src/git.ts')
 const { Store } = await import('../src/store.ts')
 const { view } = await import('../src/view.ts')
@@ -20,26 +119,13 @@ const { view } = await import('../src/view.ts')
 const project = path.join(dir, 'project')
 const treeRoot = treeBase()
 fs.mkdirSync(treeRoot, { recursive: true })
-const treeParent = fs.mkdtempSync(path.join(fs.realpathSync.native(treeRoot), 'orche-hardening-'))
+const { folder: treeParent, verify: verifyParent } = temporary(treeRoot, 'orchr-hardening-')
 const tree = path.join(treeParent, path.basename(project))
-let treeAdded = false
-after(() => {
-  assert.equal(fs.realpathSync.native(treeParent), treeParent)
-  if (treeAdded && fs.existsSync(tree)) {
-    assert.equal(fs.realpathSync.native(tree), tree)
-    const common = git('-C', tree, 'rev-parse', '--git-common-dir')
-    assert.equal(
-      fs.realpathSync.native(path.resolve(tree, common)),
-      fs.realpathSync.native(path.join(project, '.git')),
-    )
-    assert.equal(git('-C', tree, 'status', '--porcelain'), '', '保留有未提交变动的测试工作树')
-    git('worktree', 'remove', tree)
-  }
-  if (!fs.readdirSync(treeParent).length) fs.rmdirSync(treeParent)
-  fs.rmSync(dir, { recursive: true, force: true })
-})
+const gitDir = path.join(project, '.git')
+const records = path.join(gitDir, 'worktrees')
 fs.mkdirSync(project)
-const git = (...args) =>
+const projectId = directoryId(project)
+const runGit = (env, ...args) =>
   execFileSync(
     'git',
     [
@@ -48,24 +134,241 @@ const git = (...args) =>
       '-c',
       'user.name=Evidence Test',
       '-c',
-      'user.email=test@orche.invalid',
+      'user.email=test@orchr.invalid',
       '-c',
       'commit.gpgSign=false',
       ...args,
     ],
-    { cwd: project, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd: project, env, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   ).trim()
+const git = (...args) => runGit(process.env, ...args)
+const cleanupGit = (...args) =>
+  runGit(
+    { ...minimalEnv(), LC_ALL: 'C', LANGUAGE: 'C' },
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.quotePath=false',
+    '--no-optional-locks',
+    ...args,
+  )
 git('init', '-q', '-b', 'main')
+const gitId = directoryId(gitDir)
 git('config', 'core.autocrlf', 'false')
 fs.writeFileSync(path.join(project, 'value.js'), 'export const value = 1\n')
 git('add', 'value.js')
 git('commit', '-qm', 'seed')
 const base = git('rev-parse', 'HEAD')
 git('worktree', 'add', '-q', '-b', 'delivery', tree, base)
-treeAdded = true
+const treeId = directoryId(tree)
+const recordsId = directoryId(records)
+const [recordName] = fs.readdirSync(records)
+const record = path.join(records, recordName)
+const recordId = directoryId(record)
+
+after(() => {
+  function checkProject() {
+    verifyDir()
+    assert.equal(directoryId(project), projectId, '测试仓库身份已变化')
+    assert.equal(directoryId(gitDir), gitId, '测试 Git 目录身份已变化')
+  }
+  function checkTree() {
+    checkProject()
+    verifyParent()
+    assert.deepEqual(fs.readdirSync(treeParent), [path.basename(tree)])
+    assert.equal(directoryId(tree), treeId, '测试工作树身份已变化')
+    assert.equal(directoryId(records), recordsId)
+    assert.deepEqual(fs.readdirSync(records), [recordName], '测试工作树登记不唯一')
+    assert.equal(directoryId(record), recordId)
+    const pointer = path.join(tree, '.git')
+    const back = path.join(record, 'gitdir')
+    assert.ok(fs.lstatSync(pointer).isFile() && fs.lstatSync(back).isFile(), '工作树指针异常')
+    assert.equal(path.resolve(record, fs.readFileSync(back, 'utf8').trim()), pointer)
+  }
+  checkTree()
+  const [top, admin, common, branch] = cleanupGit(
+    '-C',
+    tree,
+    'rev-parse',
+    '--show-toplevel',
+    '--absolute-git-dir',
+    '--git-common-dir',
+    '--symbolic-full-name',
+    'HEAD',
+  ).split(/\r?\n/)
+  assert.equal(path.resolve(top), tree)
+  assert.equal(path.resolve(admin), record)
+  assert.equal(
+    fs.realpathSync.native(path.resolve(tree, common)),
+    fs.realpathSync.native(path.join(project, '.git')),
+  )
+  assert.equal(branch, 'refs/heads/delivery')
+  assert.equal(
+    cleanupGit(
+      '-C',
+      tree,
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--ignored',
+      '--ignore-submodules=none',
+    ),
+    '',
+    '保留有未提交变动的测试工作树',
+  )
+  function checkReleased() {
+    checkProject()
+    if (fs.lstatSync(records, { throwIfNoEntry: false })) {
+      assert.equal(directoryId(records), recordsId)
+      assert.deepEqual(fs.readdirSync(records), [], 'Git 仍有工作树登记')
+    }
+    assert.equal(fs.lstatSync(record, { throwIfNoEntry: false }), undefined)
+  }
+  function checkRemainder(waited) {
+    verifyParent()
+    checkReleased()
+    const present = verifyId(tree, treeId, waited)
+    assert.deepEqual(fs.readdirSync(treeParent), present ? [path.basename(tree)] : [])
+    return present
+  }
+  checkTree()
+  try {
+    cleanupGit('worktree', 'remove', tree)
+  } catch (error) {
+    removeEmpty(tree, checkRemainder, error, 'git')
+  }
+  removeEmpty(treeParent, (waited) => {
+    checkReleased()
+    return verifyParent(waited)
+  })
+  checkReleased()
+  function checkEvidence(waited = false) {
+    const present = verifyDir(waited)
+    assert.equal(fs.lstatSync(treeParent, { throwIfNoEntry: false }), undefined)
+    return present
+  }
+  checkEvidence()
+  try {
+    fs.rmSync(dir, { recursive: true })
+  } catch (error) {
+    // Windows 可能在内容已删除后短暂占用目录。只重试原目录的非递归删除。
+    removeEmpty(dir, checkEvidence, error)
+  }
+})
 fs.writeFileSync(path.join(tree, 'value.js'), 'export const value = 42\n')
 git('-C', tree, 'commit', '-qam', 'repair')
 const head = git('-C', tree, 'rev-parse', 'HEAD')
+
+function removalProbe() {
+  const calls = []
+  return {
+    platform: 'win32',
+    calls,
+    entries: () => [],
+    rmdir: (folder) => calls.push(folder),
+    wait: (attempt) => calls.push(attempt),
+  }
+}
+
+test('Windows 工作树清理只接受目标删除诊断，等待前后均核实注销', () => {
+  const folder = path.join(dir, '工作树探针')
+  const target = folder.replaceAll(path.sep, '/')
+  const stderr = `error: failed to delete '${target}': Permission denied\r\n`
+  const failure = { status: 1, signal: null, stderr }
+  const io = removalProbe()
+  let registered = false
+  function verify() {
+    assert.equal(registered, false, 'Git 仍有工作树登记')
+    return true
+  }
+  const run = (error, ops = io) => removeEmpty(folder, verify, error, 'git', ops)
+  for (const invalid of [
+    { status: 0 },
+    { status: null },
+    { signal: 'SIGTERM' },
+    { code: 'ETIMEDOUT' },
+    { stdout: 'unexpected\n' },
+    { stderr: stderr.replace(target, 'other') },
+    { stderr: stderr + 'warning: unexpected\n' },
+    { stderr: stderr.replace('Permission denied', 'Unknown error') },
+  ]) {
+    const error = { ...failure, ...invalid }
+    assert.throws(
+      () => run(error),
+      (cause) => cause === error,
+    )
+  }
+  const linux = { ...io, platform: 'linux' }
+  assert.throws(
+    () => run(failure, linux),
+    (cause) => cause === failure,
+  )
+  const register = () => {
+    registered = true
+  }
+  assert.throws(() => run(failure, { ...io, wait: register }), /仍有工作树登记/)
+  assert.throws(() => run(failure), /仍有工作树登记/)
+  assert.deepEqual(io.calls, [])
+  registered = false
+  run(failure)
+  assert.deepEqual(io.calls, [1, folder])
+  const unknown = { code: 'EIO', syscall: 'rmdir', path: folder }
+  io.rmdir = () => {
+    throw unknown
+  }
+  assert.throws(
+    () => run(failure),
+    (cause) => cause === unknown,
+  )
+  assert.deepEqual(io.calls, [1, folder, 1])
+})
+
+test('Windows 空目录清理限次等待挂起项，保留非空目录并拒绝身份变化', () => {
+  const folder = path.join(dir, '挂起删除探针')
+  const failure = { code: 'ENOTEMPTY', syscall: 'rmdir', path: folder }
+  const io = removalProbe()
+  const run = (error, verify = () => true) => removeEmpty(folder, verify, error, 'rmdir', io)
+  const runRm = (error) => removeEmpty(folder, () => true, error, 'rm', io)
+  const rmFailure = { ...failure, syscall: 'rm' }
+  for (const error of [
+    rmFailure,
+    { ...failure, code: 'ENOENT' },
+    { ...failure, code: 'EIO' },
+    { ...failure, syscall: 'unlink' },
+    { ...failure, path: dir },
+  ]) {
+    assert.throws(
+      () => run(error),
+      (cause) => cause === error,
+    )
+  }
+  assert.deepEqual(io.calls, [])
+  runRm(rmFailure)
+  assert.deepEqual(io.calls, [1, folder])
+  io.calls.length = 0
+  io.entries = () => ['pending']
+  assert.throws(() => runRm(), /保留非空测试目录/)
+  assert.deepEqual(io.calls, [])
+  assert.throws(
+    () => run(failure),
+    (cause) => cause === failure,
+  )
+  assert.deepEqual(io.calls, [1, 2, 3])
+  io.calls.length = 0
+  io.entries = () => (io.calls.length < 2 ? ['pending'] : [])
+  run(failure)
+  assert.deepEqual(io.calls, [1, 2, folder])
+  io.calls.length = 0
+  assert.throws(() => verifyId(folder, 'original', false), { code: 'ENOENT' })
+  run(failure, (waited) => {
+    verifyDir()
+    return !waited || verifyId(folder, 'original', waited)
+  })
+  assert.deepEqual(io.calls, [1])
+  const changed = (waited) => !waited || verifyId(dir, 'replaced', waited)
+  assert.throws(() => run(failure, changed), /身份已变化/)
+  assert.deepEqual(io.calls, [1, 1])
+})
 
 const result = (verdict = 'pass', severity) => ({
   kind: 'result',
@@ -531,7 +834,7 @@ test('任务收件箱按实际数量预览积压消息，重复查看和翻页�
     assert.match(text, /原问 parent · 提问派工=ask-original  原问题正文/)
     assert.match(text, /阻塞原因.*需要答复交付条件/)
     assert.match(text, /风险.*仍需核对交付范围/)
-    assert.ok(text.includes(`/orche send ${task} <答复>`))
+    assert.ok(text.includes(`/orchr send ${task} <答复>`))
     assert.match(text, /replyTo=open/)
     assert.doesNotMatch(text, /其他运行的原问|其他运行的指令|其他任务的指令|长文结尾/)
   }
@@ -611,13 +914,13 @@ test('驾驶舱区分批准配置、预检和 CLI 回报，已答问题不重复
   assert.match(detail, /legacy.*预检 未报告.*CLI 上报模型 未报告.*CLI 上报来源 未报告/)
   assert.match(detail, /routed.*预检 通过.*routed-model（与批准不一致）.*上报来源 reported-service/)
   assert.match(detail, /CLI 版本 未报告/)
-  assert.doesNotMatch(detail, /旧配置来源|旧配置版本|private\.invalid|\/orche send/)
+  assert.doesNotMatch(detail, /旧配置来源|旧配置版本|private\.invalid|\/orchr send/)
   assert.match(detail, /原问 scope.*范围是否不变/)
-  assert.match(detail, /下一步.*\/orche resume/)
+  assert.match(detail, /下一步.*\/orchr resume/)
   s.edit(r.id, (run) => {
     run.dispatches.push({ id: 'unknown', task, pid: -1, usage: 0 })
   })
   const unknown = view(s, input)
   assert.match(unknown, /下一步.*PID 未确认/)
-  assert.doesNotMatch(unknown, /\/orche resume/)
+  assert.doesNotMatch(unknown, /\/orchr resume/)
 })

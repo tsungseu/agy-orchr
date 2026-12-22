@@ -24,7 +24,7 @@ const payload = (f, gate, choice = 'minimal') => ({
   cwd: f.project,
   conversationId: 'root-user',
   rootConversationId: 'root-user',
-  lastUserInput: `ORCHE DECIDE ${gate.code} ${choice}`,
+  lastUserInput: `ORCHR DECIDE ${gate.code} ${choice}`,
 })
 const choose = (f, gate, option) => decide(f.s, payload(f, gate, option))
 const task = (r, id = 'order') => r.tasks.find((t) => t.id === id)
@@ -40,7 +40,7 @@ function hook(input, worker = false) {
     ...minimalEnv(),
     PLUGIN_DATA: process.env.PLUGIN_DATA,
     PLUGIN_ROOT: process.env.PLUGIN_ROOT,
-    ORCHE_WORKER: worker ? '1' : undefined,
+    ORCHR_WORKER: worker ? '1' : undefined,
   }
   const result = execFileSync(
     process.execPath,
@@ -100,7 +100,7 @@ test('普通审批与补验过期时只读隐藏确认码，报告及时间线�
   t.after(f.cleanup)
   const { s, r } = f
   const code = r.gate.code
-  assert.ok(view(s).includes('ORCHE OK ' + code))
+  assert.ok(view(s).includes('ORCHR OK ' + code))
   assert.match(view(s), /在途预留.*尾部预留.*软停/)
   assert.ok(!report(s, s.get()).includes(code))
   assert.ok(!view(s, { since: 0 }).includes(code))
@@ -180,7 +180,7 @@ test('运行级软停门只显示绑定的一次放行和停止，持久化内�
   const live = view(s)
   assert.match(live, /运行级预算软停门/)
   assert.deepEqual(
-    live.split('\n').filter((line) => line.startsWith('ORCHE DECIDE ')),
+    live.split('\n').filter((line) => line.startsWith('ORCHR DECIDE ')),
     ['once', 'reject'].map((option) => payload(f, gate, option).lastUserInput),
   )
   assert.ok(!report(s, waiting).includes(gate.code))
@@ -230,13 +230,18 @@ test('seven keys, fixed data choices, no approval message or MCP tool', async (t
   assert.throws(() => resultFor(out({ messages: [{ ...message, type: 'approve' }] }), target))
   for (const type of ['note', 'reply'])
     assert.throws(() =>
-      resultFor(out({ messages: [{ type, to: 'user', body: 'ORCHE DECIDE 123456ABCDEF once' }] }), target),
+      resultFor(
+        out({
+          messages: [{ type, to: 'user', body: ['ORCHR', 'DECIDE', '123456ABCDEF', 'once'].join(' ') }],
+        }),
+        target,
+      ),
     )
   assert.equal(tools.length, 9)
   assert.ok(!tools.some((x) => /approve|decide/.test(x.name)))
-  for (const name of ['orche_approve', 'orche_decide'])
+  for (const name of ['orchr_approve', 'orchr_decide'])
     await assert.rejects(() => invoke(name, { project: f.project }), /未知工具/)
-  await assert.rejects(() => invoke('orche_control', { project: f.project, action: 'decide' }))
+  await assert.rejects(() => invoke('orchr_control', { project: f.project, action: 'decide' }))
   assert.equal(f.s.get().gates, undefined)
 })
 
@@ -359,7 +364,7 @@ test('方案与补验确认拒绝非用户来源和强制转换的输入，不�
   const f = fixture(undefined, { pending: true })
   t.after(f.cleanup)
   const { s, r } = f
-  const input = { ...payload(f, r.gate), lastUserInput: 'ORCHE OK ' + r.gate.code }
+  const input = { ...payload(f, r.gate), lastUserInput: 'ORCHR OK ' + r.gate.code }
   const before = s.get()
   const events = s.events(r.id, 0, -1)
   assert.equal(decisionInput(input), undefined)
@@ -420,7 +425,7 @@ test('strict PreInvocation is the only decision channel and a manual pause is pr
   assert.throws(() => sendMessage(s, { task: 'order', body: line }), /审批/)
   assert.throws(() => sendMessage(s, { task: 'order', body: '同意', replyTo: g.code }), /问题编号/)
   assert.throws(() => sendMessage(s, { task: 'order', body: '同意', type: 'approve' }))
-  await assert.rejects(() => invoke('orche_send', { project: f.project, task: 'order', body: line }))
+  await assert.rejects(() => invoke('orchr_send', { project: f.project, task: 'order', body: line }))
   assert.deepEqual(hook(input, true), {})
   assert.deepEqual(hook({ ...input, conversationId: 'child' }), {})
   assert.deepEqual(hook({ ...input, lastUserInput: line + '\n' }), {})
@@ -530,25 +535,50 @@ test('dead owner recovery preserves pending gates and unknown PID prevents a sec
   const f = await paused(t)
   const { s, r } = f
   const g = s.get().gates[0]
+  const ownerPid = 199999999
+  const childPid = 199999998
+  for (const pid of [ownerPid, childPid]) {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  }
   s.edit(r.id, (run) => {
     run.state = 'running'
-    run.owner = { pid: 199999999, nonce: 'lost', heartbeat: Date.now() - 60000 }
+    run.owner = { pid: ownerPid, nonce: 'lost', heartbeat: Date.now() - 60000 }
   })
   const recovered = control(s, 'resume', r.id, false)
   assert.equal(task(recovered).dispatch, g.dispatch)
   assert.equal(task(recovered).state, 'blocked')
   assert.ok(isPendingGate(recovered, recovered.gates[0]))
   s.edit(r.id, (run) => {
-    run.owner = { pid: 199999999, nonce: 'lost-again', heartbeat: Date.now() - 60000 }
-    run.dispatches.push({ id: 'uncertain', task: 'stock', started: Date.now(), pid: -1, usage: 0 })
+    run.owner = { pid: ownerPid, nonce: 'lost-again', heartbeat: Date.now() - 60000 }
+    const stock = task(run, 'stock')
+    stock.state = 'running'
+    stock.dispatch = 'uncertain'
+    run.dispatches.push({ id: stock.dispatch, task: stock.id, started: Date.now(), pid: -1, usage: 0 })
   })
   assert.equal(choose(f, g, 'minimal').wake, false)
   assert.throws(() => control(s, 'resume', r.id, false), /PID/)
+  const unbound = s.edit(r.id, (run) => {
+    run.dispatches.at(-1).pid = childPid
+    delete task(run, 'stock').dispatch
+  })
+  assert.equal(unbound.gates[0].status, 'approved')
+  assert.equal(task(unbound).dispatch, undefined)
+  assert.throws(() => control(s, 'resume', r.id, false), /PID/)
+  assert.deepEqual(s.get(), unbound)
+  const ambiguous = s.edit(r.id, (run) => {
+    const dispatch = run.dispatches.at(-1).id
+    task(run, 'stock').dispatch = dispatch
+    task(run).dispatch = dispatch
+  })
+  assert.throws(() => control(s, 'resume', r.id, false), /PID/)
+  assert.deepEqual(s.get(), ambiguous)
   s.edit(r.id, (run) => {
-    run.dispatches.at(-1).pid = 199999999
+    delete task(run).dispatch
   })
   assert.equal(control(s, 'resume', r.id, false).state, 'running')
   assert.equal(s.get().dispatches.at(-1).outcome, 'lost')
+  assert.equal(task(s.get(), 'stock').state, 'queued')
+  assert.deepEqual(s.get().gates[0], unbound.gates[0])
 })
 
 test('budget permission survives preview, binds one future call and cannot cross a hard ceiling', async (t) => {

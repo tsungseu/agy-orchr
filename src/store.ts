@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
 import { alive, assert, atomic, clip, hash, location, mkdir, now, scrub, uid } from './common.ts'
-import type { Artifact, EventRow, Notice, Run, Task } from './types.ts'
+import type { Artifact, Dispatch, EventRow, Notice, Run, Task } from './types.ts'
 import { approvalText, cancelGates, expireGates, isPendingGate } from './gates.ts'
 
 export function dispatchUsage(d: Run['dispatches'][number]) {
@@ -51,6 +51,16 @@ const pendingInput =
 const linkedReply =
   "a.run=q.run AND a.replyTo=q.id AND a.type='reply' AND a.recipient=q.sender AND (a.sender=q.recipient OR a.sender='user')"
 
+function unseenInput(seen: string | ReadonlySet<string>) {
+  if (typeof seen === 'string')
+    return {
+      sql: " AND (?='' OR receipt='saved' OR coalesce(receivedBy,'')<>?)",
+      args: [seen, seen],
+    }
+  // A dispatch can span several CLI sessions. Only the live session's IDs prove coverage.
+  return { sql: ' AND id NOT IN (SELECT value FROM json_each(?))', args: [JSON.stringify([...seen])] }
+}
+
 export const isTerminal = (r: Run) => ['delivered', 'stopped'].includes(r.state)
 export const usedTime = (r: Run) => r.elapsed + (r.clock ? Math.max(0, now() - r.clock) : 0)
 export function frozen(r: Run) {
@@ -74,13 +84,123 @@ export function idle(r: Run) {
   if (r.clock) r.elapsed = usedTime(r)
   delete r.clock
 }
+function validPid(pid?: number): pid is number {
+  return pid !== undefined && Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff
+}
+export function boundChild(d: Dispatch, leaseTag: string | undefined) {
+  const child = d.child
+  if (
+    child &&
+    leaseTag &&
+    d.leaseTag === leaseTag &&
+    child.leaseTag === leaseTag &&
+    child.dispatch === d.id &&
+    child.task === d.task
+  )
+    return child
+}
+// A completed dispatch can be historical. An unfinished one also needs current lease evidence below.
+export function dispatchIdle(d: Dispatch) {
+  if (d.pid !== undefined || d.turns?.some((turn) => turn.ended === undefined)) return false
+  if (d.child === undefined) return true
+  const child = boundChild(d, d.leaseTag)
+  if (!child) return false
+  if (child.phase === 'not-started')
+    return !d.turns?.length && d.usage === 0 && child.pid === undefined && child.call === undefined
+  return (
+    child.phase === 'exited' &&
+    (child.pid === undefined || validPid(child.pid)) &&
+    child.call === d.turns?.at(-1)?.call
+  )
+}
+export function pendingWrite(d: Dispatch) {
+  return d.outcome === 'writing' || (!!d.write && d.outcome !== 'completed')
+}
+export function uniqueDispatch(r: Run, t: Task, d: Dispatch) {
+  return (
+    !!d.id &&
+    !!d.task &&
+    t.id === d.task &&
+    t.dispatch === d.id &&
+    r.tasks.filter((a) => a.id === d.task || a.dispatch === d.id).length === 1 &&
+    r.dispatches.filter((a) => a.id === d.id || (a.task === d.task && !a.ended)).length === 1 &&
+    r.dispatches.findLast((a) => a.task === d.task) === d
+  )
+}
 export function canRecover(r: Run) {
-  if (r.owner && (!Number.isSafeInteger(r.owner.pid) || r.owner.pid < 0 || alive(r.owner.pid))) return false
+  if (r.owner && (!validPid(r.owner.pid) || alive(r.owner.pid) || !r.owner.nonce)) return false
+  const leaseTag = r.owner ? hash(r.owner.nonce) : r.releasedLeaseTag
+  const seen = new Set<number>()
+  const ownerPid = r.owner?.pid ?? r.releasedOwnerPid
+  if (ownerPid !== undefined) seen.add(ownerPid)
+  function confirmedDead(pid?: number) {
+    if (!validPid(pid) || seen.has(pid) || alive(pid)) return false
+    seen.add(pid)
+    return true
+  }
   return r.dispatches.every((d) => {
-    const pending = d.turns?.some((turn) => turn.ended === undefined)
-    if (d.ended && !pending && d.pid === undefined) return true
-    return d.pid !== undefined && Number.isSafeInteger(d.pid) && d.pid > 0 && !alive(d.pid)
+    if (d.ended !== undefined) return Number.isSafeInteger(d.ended) && d.ended > 0 && dispatchIdle(d)
+    if (d.turns?.slice(0, -1).some((turn) => turn.ended === undefined)) return false
+    const task = r.tasks.find((t) => t.id === d.task)
+    if (
+      d.retired ||
+      !task ||
+      !uniqueDispatch(r, task, d) ||
+      !['running', 'failed', 'blocked'].includes(task.state)
+    )
+      return false
+    // A missing child on a leased dispatch is damaged evidence, not a legacy launch.
+    if (d.child === undefined)
+      return (
+        d.leaseTag === undefined &&
+        d.write === undefined &&
+        d.outcome === undefined &&
+        Number.isSafeInteger(d.started) &&
+        d.started > 0 &&
+        confirmedDead(d.pid)
+      )
+    const child = boundChild(d, leaseTag)
+    if (!child) return false
+    if (child.phase === 'not-started') return task.state === 'running' && dispatchIdle(d)
+    if (child.phase === 'starting' || !confirmedDead(child.pid)) return false
+    const turn = d.turns?.at(-1)
+    const test = ['baseline', 'test', 'verify'].includes(task.kind)
+    if (child.call !== turn?.call || (test ? !!turn : !turn)) return false
+    if (child.phase === 'exited') return dispatchIdle(d)
+    return child.phase === 'running' && d.pid === child.pid && turn?.ended === undefined
   })
+}
+
+// Only process settlement and recovery after a verified exit release a reservation.
+export function settleTurn(d: Dispatch) {
+  const turn = d.turns?.at(-1)
+  if (turn && turn.ended === undefined) turn.ended = now()
+}
+export function settleRecovered(r: Run) {
+  // Check the complete set before changing any dispatch or consuming a permit.
+  if (!canRecover(r)) return false
+  for (const d of r.dispatches) {
+    if (d.ended) continue
+    settleTurn(d)
+    if (d.child?.phase === 'running') d.child.phase = 'exited'
+    delete d.pid
+    d.ended = now()
+    if (!pendingWrite(d)) {
+      d.retired = true
+      d.outcome = 'lost'
+    }
+    const task = r.tasks.find((t) => t.dispatch === d.id)!
+    if (task.state === 'running') {
+      task.ended = d.ended
+      task.state = task.result?.kind === 'question' ? 'blocked' : 'failed'
+    }
+  }
+  const permit = r.budget?.permit
+  // A permit bound to a dispatch that already started cannot be transferred.
+  if (permit && r.dispatches.some((d) => d.id === permit.dispatch)) delete r.budget!.permit
+  delete r.releasedLeaseTag
+  delete r.releasedOwnerPid
+  return true
 }
 export function snapshot(r: Run) {
   const pending = (r.gates ?? []).filter((g) => isPendingGate(r, g))
@@ -166,7 +286,7 @@ export class Store {
   }
   get(id?: string): Run {
     const r = this.maybe(id)
-    assert(r, '未找到运行记录。请用 /orche 加开发目标开始。')
+    assert(r, '未找到运行记录。请用 /orchr 加开发目标开始。')
     return r
   }
   maybe(id?: string): Run | undefined {
@@ -190,7 +310,10 @@ export class Store {
   create(r: Run) {
     this.tx(() => {
       const old = this.maybe()
-      assert(!old || isTerminal(old), '当前项目还有运行 ' + old?.id + '，请查看或停止后再提交新方案')
+      assert(
+        !old || (isTerminal(old) && canRecover(old)),
+        '当前项目还有运行 ' + old?.id + '，请查看或停止后再提交新方案',
+      )
       this.db
         .prepare('INSERT INTO runs(id,created,doc) VALUES(?,?,?)')
         .run(r.id, r.created, JSON.stringify(r))
@@ -226,12 +349,19 @@ export class Store {
   }
   checkpoint(r: Run, failure?: string) {
     assert(this.db.isTransaction, '检查点必须与运行状态一并提交')
-    // An unconfirmed live invocation still occupies its reservation and running time.
-    if (!r.dispatches.some((d) => d.turns?.some((turn) => turn.ended === undefined))) idle(r)
+    // Preserve both the lease binding and PID conflicts across an unsuccessful release.
+    if (r.owner && r.dispatches.some((d) => !d.ended)) {
+      r.releasedLeaseTag = hash(r.owner.nonce)
+      r.releasedOwnerPid = r.owner.pid
+    }
     delete r.owner
     delete r.report
+    const closing = r.state === 'stopping' || r.state === 'pausing'
+    const recoverable = closing ? settleRecovered(r) : canRecover(r)
+    // An unconfirmed live invocation still occupies its reservation and running time.
+    if (recoverable && !r.dispatches.some((d) => d.turns?.some((turn) => turn.ended === undefined))) idle(r)
     if (r.state === 'stopping') {
-      if (canRecover(r)) {
+      if (recoverable) {
         r.state = 'stopped'
         r.finished = now()
         r.reason = '已停止，分支和证据保留'
@@ -244,7 +374,7 @@ export class Store {
       if (failure !== undefined) delete r.gateWait
       r.reason = failure || '后台提前退出'
     } else if (r.state === 'pausing') {
-      if (canRecover(r)) {
+      if (recoverable) {
         r.state = 'paused'
         r.reason = '已在安全边界暂停，可以恢复'
       } else {
@@ -369,13 +499,12 @@ export class Store {
       delivered = rows[0]?.delivered ?? 0
     return { total, notes, delivered, saved: total - delivered, critical: total - notes, rows }
   }
-  inbox(run: string, task: string, dispatch = '', detectOverflow = false) {
-    // Only callers holding a live continuation supply a dispatch. Cold starts replay deliveries.
-    const unseen = " AND (?='' OR receipt='saved' OR coalesce(receivedBy,'')<>?)"
+  inbox(run: string, task: string, seen: string | ReadonlySet<string> = '', detectOverflow = false) {
+    const { sql: unseen, args } = unseenInput(seen)
     const limit = detectOverflow ? 51 : 50
     const rows = this.db
       .prepare(pendingInput + unseen + ' ORDER BY seq LIMIT ?')
-      .all(run, task, dispatch, dispatch, limit) as unknown as EventRow[]
+      .all(run, task, ...args, limit) as unknown as EventRow[]
     if (rows.length < limit) {
       const notes = this.db
         .prepare(
@@ -383,7 +512,7 @@ export class Store {
             unseen +
             ' ORDER BY seq LIMIT ?',
         )
-        .all(run, task, dispatch, dispatch, limit - rows.length) as unknown as EventRow[]
+        .all(run, task, ...args, limit - rows.length) as unknown as EventRow[]
       rows.push(...notes)
     }
     return rows
@@ -404,10 +533,9 @@ export class Store {
       .prepare(pendingInput + " AND receipt='saved' ORDER BY seq LIMIT 50")
       .all(run, task) as unknown as EventRow[]
   }
-  hasNewInput(run: string, task: string, dispatch: string) {
-    return !!this.db
-      .prepare(pendingInput + " AND (receipt='saved' OR coalesce(receivedBy,'')<>?) LIMIT 1")
-      .get(run, task, dispatch)
+  hasNewInput(run: string, task: string, seen: string | ReadonlySet<string>) {
+    const { sql, args } = unseenInput(seen)
+    return !!this.db.prepare(pendingInput + sql + ' LIMIT 1').get(run, task, ...args)
   }
   question(run: string, id: string) {
     return this.db
@@ -424,6 +552,9 @@ export class Store {
           ' LIMIT 1',
       )
       .get(run, task, ...(question ? [question] : []))
+  }
+  canResumeQuestion(run: string, task: string) {
+    return !this.questions(run, task, 1).length && this.hasPendingReply(run, task)
   }
   questions(run: string, task?: string, limit = -1): EventRow[] {
     return this.db
@@ -531,8 +662,11 @@ export class Store {
         })
     }
   }
+  artifactBody(run: string, content: string) {
+    return clip(this.logText(run, content), 512 * 1024)
+  }
   artifact(run: string, t: Pick<Task, 'id' | 'dispatch'>, kind: string, content: string) {
-    const body = clip(this.logText(run, content), 512 * 1024),
+    const body = this.artifactBody(run, content),
       id = 'a' + uid(6)
     this.db
       .prepare(

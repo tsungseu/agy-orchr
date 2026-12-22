@@ -5,7 +5,7 @@ import { Store } from './store.ts'
 import { consent, decide, decisionInput, launchWorker } from './control.ts'
 
 function processHook() {
-  if (process.env.ORCHE_WORKER) return {}
+  if (process.env.ORCHR_WORKER) return {}
   const payload = JSON.parse(fs.readFileSync(0, 'utf8'))
   if (
     payload.hookEventName !== 'PreInvocation' ||
@@ -15,8 +15,8 @@ function processHook() {
     return {}
   const choice = decisionInput(payload)
   const input = String(payload.lastUserInput || '').trim()
-  const match = /^ORCHE OK [0-9A-F]{12}$/.test(input)
-  const intent = /(?:\/orche\b|agy[- ]orche|多智能体编排|orche_(?:context|propose))/i.test(input)
+  const match = /^ORCHR OK [0-9A-F]{12}$/.test(input)
+  const intent = /(?:\/orchr\b|agy[- ]orchr|多智能体编排|orchr_(?:context|propose))/i.test(input)
   if (!match && !intent && !choice) return {}
   const project = nearest(payload.cwd)
   if (!fs.existsSync(path.join(project, '.git'))) return {}
@@ -32,7 +32,7 @@ function processHook() {
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: 'Agy Orche ' + text + ' · #' + run.id + '。请用 orche_view 查看当前状态。',
+              systemMessage: 'Agy Orchr ' + text + ' · #' + run.id + '。请用 orchr_view 查看当前状态。',
             },
           },
         ],
@@ -52,7 +52,7 @@ function processHook() {
         {
           systemMessage: {
             systemMessage:
-              'Agy Orche 已验证本次确认并启动 #' + r.id + '。只调用 orche_view 获取状态，无需重复启动。',
+              'Agy Orchr 已验证本次确认并启动 #' + r.id + '。只调用 orchr_view 获取状态，无需重复启动。',
           },
         },
       ],
@@ -67,7 +67,7 @@ try {
   process.stdout.write(
     JSON.stringify({
       injectSteps: [
-        { systemMessage: { systemMessage: 'Orche 钩子未能完成操作，请检查 /orche-view。' + errorText(e) } },
+        { systemMessage: { systemMessage: 'Orchr 钩子未能完成操作，请检查 /orchr-view。' + errorText(e) } },
       ],
     }),
   )

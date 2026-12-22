@@ -16,8 +16,8 @@ import {
   wakeGated,
 } from './gates.ts'
 import { stage } from './plan.ts'
-import { canRecover, frozen, isTerminal } from './store.ts'
-import { exhausted, settleTurn } from './budget.ts'
+import { canRecover, dispatchIdle, frozen, isTerminal, pendingWrite, settleRecovered } from './store.ts'
+import { exhausted } from './budget.ts'
 import { cleanData } from './policy.ts'
 import type { Store } from './store.ts'
 import type { Run, Json } from './types.ts'
@@ -31,7 +31,7 @@ function recheckDigest(r: Run) {
   const last = r.tasks.at(-1)
   assert(
     !r.owner &&
-      r.dispatches.every((d) => d.ended) &&
+      r.dispatches.every((d) => d.ended && dispatchIdle(d)) &&
       r.rechecked === undefined &&
       last?.id === 'signoff' &&
       last.kind === 'signoff' &&
@@ -42,7 +42,7 @@ function recheckDigest(r: Run) {
   assert(
     r.head &&
       r.tree &&
-      key(r.tree) === key(treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')) &&
+      key(r.tree) === key(treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery', r.plan.delivery)) &&
       verify?.state === 'done' &&
       verify.passed === true &&
       verify.testedCommit === r.head,
@@ -58,7 +58,7 @@ function recheckDigest(r: Run) {
   return digest
 }
 function confirmationCode(input: string) {
-  return /^ORCHE OK ([0-9A-F]{12})$/.exec(input.trim())?.[1]
+  return /^ORCHR OK ([0-9A-F]{12})$/.exec(input.trim())?.[1]
 }
 export function consent(
   s: Store,
@@ -72,7 +72,7 @@ export function consent(
     '必须在项目主会话批准',
   )
   const code = confirmationCode(utterance)
-  assert(code, '确认必须是单独的一行 ORCHE OK 加批准码')
+  assert(code, '确认必须是单独的一行 ORCHR OK 加批准码')
   const old = s.get()
   assert(head(s.project) === old.plan.base, '基线 HEAD 已发生变化，请取消旧方案后重新规划')
   return s.edit(old.id, (r) => {
@@ -124,7 +124,7 @@ export function launchWorker(s: Store, id: string, fromGate = false) {
     )
       return
     assert(
-      r.state === 'running' && !r.owner && r.dispatches.every((d) => d.ended),
+      r.state === 'running' && !r.owner && r.dispatches.every((d) => d.ended && dispatchIdle(d)),
       '已有执行进程、未结算派工或状态不允许启动',
     )
     r.owner = { pid: 0, nonce, heartbeat: now() }
@@ -144,8 +144,8 @@ export function launchWorker(s: Store, id: string, fromGate = false) {
         ...process.env,
         PLUGIN_ROOT: pluginRoot,
         PLUGIN_DATA: dataRoot,
-        ORCHE_LEASE: nonce,
-        ORCHE_WORKER: '1',
+        ORCHR_LEASE: nonce,
+        ORCHR_WORKER: '1',
       },
     })
     cp.once('error', () => {})
@@ -167,33 +167,35 @@ export function launchWorker(s: Store, id: string, fromGate = false) {
   throw new Error(failure)
 }
 function recover(s: Store, r: Run) {
-  assert(canRecover(r), '仍有派工进程存活或 PID 未确认，拒绝重复执行。请先检查运行进程。')
-  if (r.owner?.pid === 0) assert(now() - r.owner.heartbeat > 20000, '正在建立后台进程')
+  assert(settleRecovered(r), '仍有派工进程存活或 PID 未确认，拒绝重复执行。请先检查运行进程。')
   if (r.clock) r.elapsed += Math.max(0, (r.owner?.heartbeat || now()) - r.clock)
   delete r.clock
   delete r.owner
-  for (const d of r.dispatches) {
-    // canRecover has fenced unknown and surviving processes before any reservation is released.
-    settleTurn(d)
-    if (!d.ended) {
-      d.retired = true
-      d.ended = now()
-      d.outcome = 'lost'
-    }
-  }
-  const permit = r.budget?.permit
-  // A failed preflight that already created the designated dispatch cannot transfer its permission.
-  if (permit && r.dispatches.some((d) => d.id === permit.dispatch)) delete r.budget!.permit
   for (const t of r.tasks) {
     if (held(r, t.id)) continue
+    const merge = r.mergeIntent
+    if (merge && (t.id === merge.task || t.dispatch === merge.dispatch)) continue
+    if (r.dispatches.some((d) => d.id === t.dispatch && pendingWrite(d))) {
+      // The CLI has exited. Keep its dispatch and closed inbox until Git and evidence settle together.
+      if (t.state === 'running') t.state = 'failed'
+      continue
+    }
+    if (
+      t.result?.kind === 'question' &&
+      ['running', 'failed', 'blocked', 'queued'].includes(t.state) &&
+      !s.canResumeQuestion(r.id, t.id)
+    ) {
+      // Keep the sender and original thread intact until a linked answer is available.
+      t.state = 'blocked'
+      continue
+    }
     if (['running', 'failed', 'blocked'].includes(t.state)) requeue(t)
   }
   s.event(r.id, 'recovery', '已核实没有存活的旧派工，使用已保存的任务和提交恢复')
 }
 function stopRun(s: Store, r: Run) {
   delete r.gate
-  if (r.owner && (alive(r.owner.pid) || (!r.owner.pid && now() - r.owner.heartbeat < 20000)))
-    r.state = 'stopping'
+  if (r.owner && (alive(r.owner.pid) || r.owner.pid === 0)) r.state = 'stopping'
   else {
     assert(canRecover(r), '后台已失联，仍有子进程或未知 PID。保留现场，不报告为已停止。')
     recover(s, r)
@@ -205,7 +207,7 @@ function stopRun(s: Store, r: Run) {
 
 export function decisionInput(payload: Json) {
   if (
-    process.env.ORCHE_WORKER ||
+    process.env.ORCHR_WORKER ||
     payload.hookEventName !== 'PreInvocation' ||
     typeof payload.cwd !== 'string' ||
     !path.isAbsolute(payload.cwd) ||
@@ -225,12 +227,12 @@ export function decisionInput(payload: Json) {
       payload.inputSource,
     ].some((v) => v !== undefined && v !== 'user')
   ) {
-    // The hook checks ORCHE OK after this parser returns, including string coercion.
+    // The hook checks ORCHR OK after this parser returns, including string coercion.
     const input = String(payload.lastUserInput || '')
     assert(!confirmationCode(input), '方案及补验确认必须来自项目根会话用户')
     return
   }
-  const match = /^ORCHE DECIDE ([0-9A-F]{12}) ([a-z][a-z0-9-]{0,23})$/.exec(payload.lastUserInput)
+  const match = /^ORCHR DECIDE ([0-9A-F]{12}) ([a-z][a-z0-9-]{0,23})$/.exec(payload.lastUserInput)
   if (match && match[0] === payload.lastUserInput) return { code: match[1], option: match[2] }
 }
 
@@ -316,8 +318,7 @@ export function decide(s: Store, payload: Json) {
       (r.state !== 'running' && !(r.state === 'blocked' && r.gateWait)) ||
       budgetLocked(r) ||
       r.qualityBlocked ||
-      !canRecover(r) ||
-      (r.owner?.pid === 0 && now() - r.owner.heartbeat <= 20000)
+      !canRecover(r)
     )
       return
     if (r.owner) {
@@ -374,14 +375,31 @@ export function control(s: Store, action: string, id?: string, start = true) {
         denied = '验收未通过、预算已用尽或预算软停。不能通过恢复绕过限制。'
         return
       }
+      const closed = new Set(r.tasks.filter((t) => t.inputClosed).map((t) => t.id))
+      recover(s, r)
+      // Validate the recovered queue under the same lock. A failed check rolls back recovery.
       for (const t of r.tasks.filter((t) => t.result?.kind === 'question' && t.state === 'blocked')) {
+        const pending = s.questions(r.id, t.id, 2)
+        const q = pending[0]
+        const peer = q && r.tasks.find((a) => a.id === q.recipient)
         assert(
-          !s.questions(r.id, t.id, 1).length && s.hasPendingReply(r.id, t.id),
-          '请先用 /orche send ' + t.id + ' 回复待处理问题',
+          pending.length === 1 &&
+            q.sender === t.id &&
+            q.dispatch === t.dispatch &&
+            !['user', 'commander'].includes(q.recipient) &&
+            ['saved', 'delivered'].includes(q.receipt) &&
+            !closed.has(t.id) &&
+            !held(r, t.id) &&
+            peer?.state === 'queued' &&
+            ['dev', 'review', 'fix', 'signoff'].includes(peer.kind) &&
+            !closed.has(peer.id) &&
+            !held(r, peer.id) &&
+            (!r.budget?.permit || r.budget.permit.task === peer.id) &&
+            peer.dependsOn.every((id) => r.tasks.some((a) => a.id === id && a.state === 'done')),
+          '请先用 /orchr send ' + t.id + ' 回复待处理问题，代答同伴问题请指定 replyTo',
         )
       }
-      recover(s, r)
-      if (r.tasks.some((t) => held(r, t.id)) && !hasWork(r)) {
+      if (r.tasks.some((t) => held(r, t.id)) && !hasWork(r) && !r.dispatches.some(pendingWrite)) {
         r.state = 'blocked'
         r.gateWait = true
         denied = r.reason = gateReason(r)
@@ -428,12 +446,15 @@ export function sendMessage(s: Store, input: Json) {
     )
     const accepts =
       ['queued', 'running', 'blocked', 'failed'].includes(t.state) &&
-      !(t.state === 'running' && t.inputClosed)
+      !(
+        t.inputClosed &&
+        (t.state === 'running' || r.dispatches.some((d) => d.id === t.dispatch && pendingWrite(d)))
+      )
     const pending = input.replyTo ? [] : s.questions(r.id, t.id, 2)
     assert(pending.length < 2, '存在多个待答问题，请明确指定 replyTo')
     const replyTo = input.replyTo
       ? cleanData(input.replyTo, '问题编号', 72)
-      : pending.length === 1
+      : pending.length === 1 && ['user', 'commander'].includes(pending[0].recipient)
         ? pending[0].id
         : undefined
     if (!accepts) error = '目标任务已结束输入，请将补充要求发往后续任务'

@@ -37,7 +37,7 @@ export function decisionRequests(messages: Result['messages'], readOnly: boolean
   })
 }
 
-export const approvalText = (text: string) => /(?:^|[\r\n])\s*ORCHE\s+(?:OK|DECIDE)(?:\s|$)/i.test(text)
+export const approvalText = (text: string) => /(?:^|[\r\n])\s*ORCH[ER]\s+(?:OK|DECIDE)(?:\s|$)/i.test(text)
 
 function seal(g: DecisionGate) {
   return hash(
@@ -135,7 +135,7 @@ export function openTaskGates(s: Store, r: Run, t: Task, d: Dispatch, result: Re
   t.ended = d.ended = now()
   d.outcome = 'decision'
   t.state = 'blocked'
-  t.error = '等待主会话决策，请查看 /orche-view'
+  t.error = '等待主会话决策，请查看 /orchr-view'
   delete t.result
   delete t.session
   delete t.inputClosed
@@ -247,7 +247,7 @@ export function held(r: Run, task: string) {
 
 export function gateReason(r: Run) {
   return r.gates?.some((g) => g.status === 'pending')
-    ? '等待主会话决策，请查看 /orche-view。拒绝或过期后请停止并重新规划。'
+    ? '等待主会话决策，请查看 /orchr-view。拒绝或过期后请停止并重新规划。'
     : '决策已拒绝或过期，请停止本次运行并重新规划'
 }
 

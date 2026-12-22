@@ -5,7 +5,9 @@ import type { Store } from './store.ts'
 import type { Dispatch, Run, Json, Task, EventRow } from './types.ts'
 import { approval } from './plan.ts'
 import { exhausted, forecast } from './budget.ts'
-import { isPendingGate } from './gates.ts'
+import { hasWork, held, isPendingGate } from './gates.ts'
+import { maxTurns } from './contract.ts'
+import { pendingWrite } from './checkpoint.ts'
 
 const states: Record<string, string> = {
   pending: '待批准',
@@ -32,6 +34,39 @@ const icons: Record<string, string> = {
   skipped: '·',
 }
 const localKinds = ['integrate', 'test', 'verify', 'baseline']
+function reviewed(t: Task) {
+  return (t.kind === 'review' || t.kind === 'signoff') && (t.state === 'done' || !!t.reviewedCommit)
+}
+function reviewLine(t: Task, r: Run) {
+  const review = t.kind === 'review'
+  const label = review ? '独立复审提交 ' : '签收核对提交 '
+  const coverage =
+    !t.reviewedCommit || !r.head
+      ? '无法判断覆盖范围'
+      : t.reviewedCommit === r.head
+        ? '与当前交付提交一致'
+        : `与当前交付提交不同，本次${review ? '复审' : '签收'}未覆盖其后差异 ${t.reviewedCommit}..${r.head}`
+  return (
+    label +
+    (t.reviewedCommit || '未记录') +
+    ' · ' +
+    coverage +
+    (t.reviewProof ? ' · 证据 @' + t.reviewProof : '')
+  )
+}
+function turnProgress(d: Dispatch) {
+  if (!d.turns) return '派工回合未记录'
+  const left = Math.max(0, maxTurns - d.turns.length)
+  const note =
+    d.ended !== undefined || d.retired
+      ? `结束时剩余 ${left} 回合（不可续用）`
+      : `剩余 ${left} 回合（含最终答复，仍须通过预算及派工校验）`
+  return `派工已用 ${d.turns.length}/${maxTurns} 回合 · ${note}`
+}
+function handoffLine(t: Task) {
+  const h = t.handoff!
+  return `待重整审查材料 · 目标 ${h.target} · ${count(h.bytes)} B · 可用 ${count(h.available)} B · 证据 @${h.artifacts.join(' @')}`
+}
 export function describe(t: Task, r: Run) {
   if (t.kind === 'plan') return r.plan.planner
   if (localKinds.includes(t.kind)) return '本地引擎'
@@ -87,7 +122,8 @@ function budgetLines(r: Run) {
   const tokens = b.reported === null ? '未报告' : count(b.reported)
   const lines = [
     `预算  ${r.calls}/${b.calls} 回合（${percentage(b.percent.calls)}） · ` +
-      `运行 ${duration(b.elapsed)}/${b.minutes} 分钟（${percentage(b.percent.minutes)}）`,
+      `运行 ${duration(b.elapsed)}/${b.minutes} 分钟（${percentage(b.percent.minutes)}）` +
+      ` · 总调用额度剩余 ${Math.max(0, b.calls - r.calls)} 回合（未扣预留）`,
     `CLI 报告用量（非账单）  ${tokens} / ${count(b.tokens)} tokens（${percentage(b.percent.tokens)}）` +
       ` · 有逐轮实报 ${known}/${r.calls} · 仅累计已报告部分`,
     '  分项 tokens（可能重叠）  ' + parts.join(' · '),
@@ -130,7 +166,7 @@ function contextLines(r: Run, task?: string) {
     if (task && d.task !== task) continue
     const t = r.tasks.find((v) => v.id === d.task)
     if (!t || t.kind === 'plan' || localKinds.includes(t.kind)) continue
-    lines.push(`  ${d.task} · 派工 ${d.id}`)
+    lines.push(`  ${d.task} · 派工 ${d.id} · ${turnProgress(d)}`)
     if (!d.turns?.length) {
       lines.push('    模式、原量、实发、节省字节、省略清单与保真标记均未记录')
       continue
@@ -193,7 +229,7 @@ function gateLines(s: Store, r: Run, task?: string, interactive = false) {
       lines.push(`  ${label} · ${reason}，请核对门控记录`)
       continue
     }
-    const locked = !!(hardBudget(r) || r.qualityBlocked)
+    const locked = !!(hardBudget(r) || qualityLocked(r))
     const options = g.options.filter((o) => !locked || o.id === 'reject')
     lines.push(
       `  待决 · ${label} · ${safe(g.question)} · 截止 ${fmtTime(g.expires)}`,
@@ -201,7 +237,7 @@ function gateLines(s: Store, r: Run, task?: string, interactive = false) {
     )
     if (interactive && options.length) {
       lines.push('  仅限原项目根会话用户单独发送以下任一行，普通答复无效。')
-      for (const option of options) lines.push(`ORCHE DECIDE ${g.code} ${option.id}`)
+      for (const option of options) lines.push(`ORCHR DECIDE ${g.code} ${option.id}`)
     }
   }
   lines.push('  同选重放保留首次决策，钩子返回回执，不另计次数。冲突选择拒收。')
@@ -321,38 +357,66 @@ function inboxLines(s: Store, run: string, task: string) {
   if (total > rows.length) lines.push('    更多消息请从 since=0 分页查看任务事件。')
   return lines
 }
-function nextStep(s: Store, r: Run) {
-  if (isTerminal(r)) return '用 /orche report 核对本次运行记录和本地证据。'
-  if (r.state === 'pending') {
-    if (r.gate && r.gate.expires < now())
-      return r.gate.supplement
-        ? '补验审批已过期。提交未变时可用 /orche reverify 重新申请。'
-        : '审批已过期，请停止旧方案后重新规划。'
-    return '回到主会话核对审批单，再决定是否批准。'
-  }
-  if (r.state === 'stopping') return '等待停止完成。若 PID 未确认，请先核实进程再用 /orche stop。'
-  if (r.owner?.pid === 0) return '后台 PID 尚未确认，请稍后查看并核实进程。'
-  if (r.owner && r.owner.pid > 0 && alive(r.owner.pid))
-    return '后台仍在运行，用 /orche-view 跟进进度和待答问题。'
-  if (!canRecover(r)) return '仍有派工进程存活或 PID 未确认，请先核实进程，避免重复派工。'
-  if (hardBudget(r)) return '预算已到硬上限，请核对实报，用 /orche stop 停止后重新规划。'
-  if (r.budget?.stop?.kind === 'soft')
-    return r.gates?.some((g) => g.kind === 'budget' && isPendingGate(r, g))
-      ? '预算软停，请在根会话选择原上限内单次放行或停止。普通恢复不能放行。'
-      : '预算软停且没有有效运行门，请核对进程并停止后重新规划。'
-  if (
-    r.gates?.some(
-      (g) =>
-        g.status === 'expired' || g.status === 'rejected' || (g.status === 'pending' && g.expires <= now()),
+function qualityLocked(r: Run) {
+  return !!(r.qualityBlocked || (!r.budget && /^\s*质量检查未通过/m.test(r.reason ?? '')))
+}
+function approvalStep(r: Run) {
+  const g = r.gate
+  if (!g) return '审批记录缺失，请核对旧方案并停止后重新规划。'
+  if (!Number.isSafeInteger(g.expires) || g.expires <= now())
+    return g.supplement
+      ? '补验审批已过期。提交未变时可用 /orchr reverify 重新申请。'
+      : '方案审批已过期，请停止旧方案后重新规划。'
+  // Reuse the approval sheet's binding checks without copying a confirmation into a report or timeline.
+  if (!approval(r).endsWith('\nORCHR OK ' + g.code)) return '审批绑定已失效，请核对方案并停止后重新规划。'
+  return `${g.supplement ? '补验' : '方案'}审批有效，截止 ${fmtTime(g.expires)}。回到主会话核对审批单，再决定是否批准。`
+}
+function decisionStep(r: Run, locked: boolean) {
+  const gates = r.gates ?? []
+  const pending = gates.filter((g) => g.status === 'pending')
+  const valid = pending.filter((g) => isPendingGate(r, g))
+  const tasks = valid.filter((g) => g.kind === 'task').length
+  const parts: string[] = []
+  if (r.budget?.stop?.kind === 'soft' && !locked)
+    parts.push(
+      valid.some((g) => g.kind === 'budget')
+        ? '预算软停，请在根会话选择原上限内单次放行或停止。普通恢复不能放行。'
+        : '预算软停且没有有效运行门，请核对进程并停止后重新规划。',
     )
-  )
-    return '决策已拒绝或过期，请用 /orche stop 停止后重新规划。'
-  if (r.gates?.some((g) => g.status === 'pending'))
-    return '请用 /orche-view 核对待决门。末门同意后目标任务才可重排，暂停状态仍需人工恢复。'
-  if (r.state === 'running' || r.state === 'pausing')
-    return r.owner
-      ? '后台进程已离开，请核实旧派工后用 /orche resume 继续。'
-      : '尚未记录后台进程，请用 /orche-view 跟进并核实启动情况。'
+  if (locked && valid.length) parts.push('质量或预算硬上限禁止放行，有效待决门仅可拒绝。')
+  if (tasks && !locked) {
+    parts.push(`有效待决任务门 ${tasks} 个，请用 /orchr-view 核对待决门。末门同意后目标任务才可重排。`)
+    if (!r.budget?.stop) {
+      if (r.state === 'running') parts.push('独立任务可并行继续。')
+      if (r.state === 'paused') parts.push('暂停状态仍需人工恢复，恢复不会解除任务门。')
+    }
+  }
+  if (pending.length > valid.length)
+    parts.push(`另有 ${pending.length - valid.length} 个门已过期、绑定失效或暂不可用，请核对记录。`)
+  if (gates.some((g) => g.status === 'expired' || g.status === 'rejected'))
+    parts.push('决策已拒绝或过期，请用 /orchr stop 停止后重新规划。')
+  else if (pending.some((g) => g.kind === 'task' && !valid.includes(g)))
+    parts.push('失效任务门不能通过恢复放行，请核实后用 /orchr stop 停止并重新规划。')
+  else if (r.gateWait && !parts.length && !hasWork(r))
+    parts.push('等待决策但未找到有效待决门，请核对记录并停止后重新规划。')
+  return parts.join('')
+}
+function nextStep(s: Store, r: Run) {
+  if (isTerminal(r)) return '用 /orchr report 核对本次运行记录和本地证据。'
+  if (r.state === 'pending') return approvalStep(r)
+  if (r.state === 'stopping') return '等待停止完成。若 PID 未确认，请先核实进程再用 /orchr stop。'
+  const hard = hardBudget(r)
+  const gates = decisionStep(r, !!hard || qualityLocked(r))
+  const processState =
+    r.owner?.pid === 0
+      ? '后台 PID 尚未确认，请稍后查看并核实进程。'
+      : r.owner && r.owner.pid > 0 && alive(r.owner.pid)
+        ? '后台仍在运行，用 /orchr-view 跟进进度和待答问题。'
+        : !canRecover(r)
+          ? '仍有派工进程存活或 PID 未确认，请先核实进程，避免重复派工。'
+          : ''
+  if (hard) return processState + '预算已到硬上限，请核对实报，用 /orchr stop 停止后重新规划。' + gates
+  if (gates || processState) return processState + gates
   const last = r.tasks.at(-1)
   const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
   if (
@@ -367,20 +431,55 @@ function nextStep(s: Store, r: Run) {
     verify.passed &&
     verify.testedCommit === r.head
   )
-    return '若仅缺少证据且提交未变，用 /orche reverify 申请一次补验。实际缺陷需重新规划。'
-  if (r.qualityBlocked || (!r.budget && /^\s*质量检查未通过/m.test(r.reason ?? '')))
-    return '请核对失败证据，用 /orche stop 停止后重新规划。'
+    return '若仅缺少证据且提交未变，用 /orchr reverify 申请一次补验。实际缺陷需重新规划。'
+  if (qualityLocked(r)) return '请核对失败证据，用 /orchr stop 停止后重新规划。'
+  let peerStep = ''
   for (const t of r.tasks) {
     if (t.state !== 'blocked' || t.result?.kind !== 'question') continue
     const questions = s.questions(r.id, t.id, 2)
-    if (questions.length)
+    const q = questions[0]
+    if (q) {
+      const peer = r.tasks.find((a) => a.id === q.recipient)
+      if (
+        questions.length === 1 &&
+        q.sender === t.id &&
+        q.dispatch === t.dispatch &&
+        ['saved', 'delivered'].includes(q.receipt) &&
+        !t.inputClosed &&
+        !held(r, t.id) &&
+        peer &&
+        ['dev', 'review', 'fix', 'signoff'].includes(peer.kind) &&
+        ['queued', 'running', 'failed', 'blocked'].includes(peer.state) &&
+        !peer.inputClosed &&
+        !held(r, peer.id) &&
+        (peer.result?.kind !== 'question' || s.canResumeQuestion(r.id, peer.id)) &&
+        (!r.budget?.permit || r.budget.permit.task === peer.id) &&
+        peer.dependsOn.every((id) => r.tasks.some((a) => a.id === id && a.state === 'done'))
+      ) {
+        peerStep = `核对后可用 /orchr resume 让同伴 ${peer.id} 继续答复。普通补充不会代答，代答须指定 replyTo=${q.id}。`
+        continue
+      }
       return (
-        `用 /orche send ${t.id} <答复> 回复问题 ${questions[0].id}（replyTo=${questions[0].id}）。` +
+        `用 /orchr send ${t.id} <答复> 回复问题 ${q.id}（replyTo=${q.id}）。` +
         (questions.length > 1 ? '有多个待答问题，请逐项指定 replyTo 后再恢复。' : '答复后再恢复。')
       )
+    }
     if (!s.hasPendingReply(r.id, t.id)) return `未找到 ${t.id} 的有效待处理答复，请核对问答记录。`
   }
-  return '核对原因、待处理消息和旧派工后，可用 /orche resume 继续。'
+  if (r.mergeIntent)
+    return '请先核对交付树中的原合并对象。若有冲突，仅在批准范围内解决并完成原合并提交，再用 /orchr resume 核验。'
+  const write = r.dispatches.find(pendingWrite)
+  if (write) {
+    const ref = write.write?.intent
+    if (!ref) return `${write.task} 缺少写入意图证据，请保留工作树和人工修改，核对记录后停止并重新规划。`
+    return `请核对 ${write.task} 的写入意图 @${ref} 和工作树，保留人工修改。用 /orchr resume 核验原派工结果。`
+  }
+  if (peerStep) return peerStep
+  if (r.state === 'running' || r.state === 'pausing')
+    return r.owner
+      ? '后台进程已离开，请核实旧派工后用 /orchr resume 继续。'
+      : '尚未记录后台进程，请核实启动情况，确认没有重复派工后可用 /orchr resume 继续。'
+  return '核对原因、待处理消息和旧派工后，可用 /orchr resume 继续。'
 }
 export function view(s: Store, input: Json = {}) {
   if (input.list)
@@ -391,7 +490,7 @@ export function view(s: Store, input: Json = {}) {
         .join('\n') || '本项目暂无运行。'
     )
   const r = s.maybe(input.run)
-  if (!r) return '本项目没有找到运行，使用 /orche 加目标开始。'
+  if (!r) return '本项目没有找到运行，使用 /orchr 加目标开始。'
   if (input.artifact) {
     const b = hideCodes(r, s.read(r.id, String(input.artifact))),
       offset = num(input.offset ?? 0, 0, b.length, 'offset')
@@ -420,13 +519,17 @@ export function view(s: Store, input: Json = {}) {
     input.since === undefined,
   )
   const header = [
-    'AGY ORCHE    ' + headline(r),
+    'AGY ORCHR    ' + headline(r),
     '工作区  ' + r.plan.project + '   更新 ' + fmtTime(r.updated),
     ...budgetLines(r),
     '交付  ' + r.plan.delivery + '  ' + (r.head || '') + (r.stats ? '  ' + r.stats : ''),
   ]
   const lines: string[] = []
   if (r.tree) lines.push('工作树  ' + r.tree)
+  if (r.mergeIntent) {
+    const m = r.mergeIntent
+    lines.push(`待核对原合并  ${m.task} · 派工 ${m.dispatch} · 原交付 ${m.before} · 任务提交 ${m.commit}`)
+  }
   if (r.report) lines.push('报告  ' + r.report)
   if (r.state === 'blocked') {
     const failed = r.tasks.find((t) => t.error && ['blocked', 'failed'].includes(t.state))
@@ -455,9 +558,11 @@ export function view(s: Store, input: Json = {}) {
         r.state !== 'stopping' &&
         task &&
         ['queued', 'running', 'blocked', 'failed'].includes(task.state) &&
-        !(task.state === 'running' && task.inputClosed)
-      )
-        lines.push(`  /orche send ${q.task} <答复>（请指明 replyTo=${q.id}）`)
+        !task.inputClosed
+      ) {
+        const hint = ['user', 'commander'].includes(q.recipient) ? '请指明' : '仅在代答同伴问题时指定'
+        lines.push(`  /orchr send ${q.task} <答复>（${hint} replyTo=${q.id}）`)
+      }
     }
   }
   for (const t of tasks) {
@@ -477,6 +582,12 @@ export function view(s: Store, input: Json = {}) {
         (t.passed === undefined ? '' : '  ' + testResult(t)),
     )
     if (t.error) lines.push('  ' + clip(t.error, 450))
+    if (input.task && t.kind === 'signoff') {
+      const review = r.tasks.findLast((a) => a.kind === 'review' && reviewed(a))
+      if (review) lines.push('  ' + reviewLine(review, r))
+    }
+    if (reviewed(t)) lines.push('  ' + reviewLine(t, r))
+    if (t.handoff) lines.push('  ' + handoffLine(t))
     if (input.task) {
       lines.push(
         '  ' + t.spec,
@@ -500,9 +611,10 @@ export function view(s: Store, input: Json = {}) {
     if (t.passed !== undefined) lines.push(...testSummary(s, r, t).map((row) => '  ' + row))
     if (t.result)
       lines.push('  [' + t.result.verdict + '] ' + clip(t.result.summary, input.task ? 2500 : 200))
-    for (const f of t.result?.findings || [])
+    for (const [index, f] of (t.result?.findings ?? []).entries())
       lines.push(
-        '  [' +
+        (t.kind === 'review' ? `  ${t.id}#${index + 1} ` : '  ') +
+          '[' +
           f.severity +
           '] ' +
           f.file +
@@ -541,7 +653,7 @@ function plain(text: string) {
 export function report(s: Store, r: Run) {
   const title = r.state === 'delivered' ? '交付报告' : '运行报告（未交付）'
   const lines = [
-    '# Agy Orche · ' + title,
+    '# Agy Orchr · ' + title,
     '',
     '**' + plain(r.plan.goal) + '**',
     '',
@@ -549,6 +661,15 @@ export function report(s: Store, r: Run) {
     '- 基线 ' + r.plan.base,
     '- 本地分支 ' + r.plan.delivery,
     '- 当前提交 ' + (r.head || '尚未生成'),
+    '- 下一步 ' + plain(hideCodes(r, nextStep(s, r))),
+    ...(r.mergeIntent
+      ? [
+          '- 待核对原合并 ' +
+            plain(
+              `${r.mergeIntent.task} · 原交付 ${r.mergeIntent.before} · 任务提交 ${r.mergeIntent.commit}`,
+            ),
+        ]
+      : []),
     '- 变更 ' + (r.stats || '暂无') + ' · ' + duration(usedTime(r)) + ' · ' + r.calls + ' 模型回合',
     ...budgetLines(r).map((v) => '- ' + plain(v)),
     '- 用量仅统计返回用量的工作会话。主会话、失败请求和供应商最终账单可能不同。',
@@ -559,7 +680,7 @@ export function report(s: Store, r: Run) {
     ...gateLines(s, r).map((v) => '- ' + plain(v)),
     '',
     '- 方案摘要 SHA-256 ' + r.hash,
-    '- 确认 ' + (r.approved ? fmtTime(r.approved.at) : '等待确认'),
+    '- 方案确认 ' + (r.approved ? fmtTime(r.approved.at) : r.state === 'pending' ? '待核对' : '未批准'),
     '',
     '## 方案与验收',
     '',
@@ -611,13 +732,16 @@ export function report(s: Store, r: Run) {
         '',
       )
     if (t.testedCommit) lines.push('已验证提交 ' + t.testedCommit, '')
+    if (reviewed(t)) lines.push(reviewLine(t, r), '')
+    if (t.handoff) lines.push(plain(handoffLine(t)), '')
     if (t.passed !== undefined) lines.push(...testSummary(s, r, t).map((v) => '- ' + plain(v)), '')
     if (t.commit) lines.push('代码提交 ' + t.commit, '')
     if (t.merged) lines.push('集成提交 ' + t.merged, '')
     if (t.result) lines.push('模型结论 · ' + t.result.verdict, '', plain(t.result.summary), '')
-    for (const f of t.result?.findings || [])
+    for (const [index, f] of (t.result?.findings ?? []).entries())
       lines.push(
         '- ' +
+          (t.kind === 'review' ? `${plain(t.id)}#${index + 1} · ` : '') +
           f.severity +
           ' · ' +
           plain(f.file) +
@@ -635,7 +759,7 @@ export function report(s: Store, r: Run) {
   }
   const incidents = s
     .events(r.id, 0, 5000)
-    .filter((e) => ['blocked', 'recovery', 'worker-error', 'control'].includes(e.type))
+    .filter((e) => ['blocked', 'recovery', 'worker-error', 'control', 'handoff-overflow'].includes(e.type))
   if (incidents.length)
     lines.push(
       '## 异常与人工操作',
@@ -674,7 +798,7 @@ export function report(s: Store, r: Run) {
     '',
     '## 本地证据索引',
     '',
-    '使用 /orche-view 指定本次运行和证据编号读取对应的脱敏结果。',
+    '使用 /orchr-view 指定本次运行和证据编号读取对应的脱敏结果。',
     '',
   )
   for (const a of s.artifacts(r.id))

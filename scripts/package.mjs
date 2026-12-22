@@ -4,12 +4,12 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { zipSync, unzipSync } from 'fflate'
 
-const base = path.resolve('dist/agy-orche')
+const base = path.resolve('dist/agy-orchr')
 const files = {}
-const archive = path.resolve('dist/agy-orche.zip')
+const archive = path.resolve('dist/agy-orchr.zip')
 const mtime = new Date(2020, 0, 1)
 const metadata = JSON.parse(fs.readFileSync(path.join(base, 'plugin.json'), 'utf8'))
-assert.equal(metadata.name, 'agy-orche')
+assert.equal(metadata.name, 'agy-orchr')
 assert.equal(metadata.version, JSON.parse(fs.readFileSync('package.json', 'utf8')).version)
 for (const name of fs.readdirSync(base, { recursive: true }).sort()) {
   const full = path.join(base, name)
@@ -21,7 +21,7 @@ for (const name of fs.readdirSync(base, { recursive: true }).sort()) {
     !file.startsWith('.') && !file.includes('/.') && /\.(?:md|svg|json|mjs)$/.test(file),
     'Unexpected release file ' + file,
   )
-  files['agy-orche/' + file] = fs.readFileSync(full)
+  files['agy-orchr/' + file] = fs.readFileSync(full)
 }
 for (const entry of [
   'plugin.json',
@@ -31,15 +31,15 @@ for (const entry of [
   'runtime/hook.mjs',
   'runtime/worker.mjs',
   'runtime/status.mjs',
-  'skills/orche/SKILL.md',
-  'skills/orche-view/SKILL.md',
+  'skills/orchr/SKILL.md',
+  'skills/orchr-view/SKILL.md',
 ]) {
-  assert.ok(files['agy-orche/' + entry], 'Missing ' + entry)
+  assert.ok(files['agy-orchr/' + entry], 'Missing ' + entry)
 }
 const zip = zipSync(files, { level: 9, mtime })
 const check = unzipSync(zip)
 for (const [name, bytes] of Object.entries(files))
   assert.ok(bytes.equals(check[name]), 'ZIP verification failed ' + name)
 fs.writeFileSync(archive, zip)
-console.log('dist/agy-orche.zip · ' + Object.keys(files).length + ' files · ' + zip.byteLength + ' bytes')
+console.log('dist/agy-orchr.zip · ' + Object.keys(files).length + ' files · ' + zip.byteLength + ' bytes')
 console.log('SHA-256 ' + createHash('sha256').update(zip).digest('hex'))

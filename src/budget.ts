@@ -91,13 +91,13 @@ export function forecast(r: Run, task: Task, promptBytes = 0): BudgetForecast {
     inFlightMs = 0,
     latestAt = -1,
     ownAt = -1,
+    durationAt = -1,
     lastMs = 0
   let latest: number | undefined, own: number | undefined
-  function previous(d: Dispatch, ended: number, tokens: number, ms: number) {
+  function previous(d: Dispatch, ended: number, tokens: number) {
     if (ended >= latestAt) {
       latestAt = ended
       latest = tokens
-      lastMs = ms
     }
     if (d.task === task.id && ended >= ownAt) {
       ownAt = ended
@@ -106,14 +106,19 @@ export function forecast(r: Run, task: Task, promptBytes = 0): BudgetForecast {
   }
   for (const d of r.dispatches) {
     // A legacy aggregate is a conservative signal only. Never add it to r.tokens again.
-    if (!d.turns?.length && d.usage > 0) previous(d, d.ended ?? d.started, d.usage, 0)
+    if (!d.turns?.length && d.usage > 0) previous(d, d.ended ?? d.started, d.usage)
     for (const turn of d.turns ?? []) {
       if (turn.ended === undefined) {
         inFlightTokens += Math.max(0, turn.estimate - (turn.reported?.total ?? 0))
         // Concurrent workers consume wall time in parallel.
         inFlightMs = Math.max(inFlightMs, turn.durationEstimate - Math.max(0, at - turn.started))
-      } else if (turn.reported) {
-        previous(d, turn.ended, turn.reported.total, Math.max(0, turn.ended - turn.started))
+      } else {
+        // Process settlement supplies elapsed time even when the CLI omits usage.
+        if (turn.ended >= durationAt && turn.ended >= turn.started) {
+          durationAt = turn.ended
+          lastMs = turn.ended - turn.started
+        }
+        if (turn.reported) previous(d, turn.ended, turn.reported.total)
       }
     }
   }
@@ -135,7 +140,7 @@ export function forecast(r: Run, task: Task, promptBytes = 0): BudgetForecast {
     nextTokens,
     inFlightTokens,
     tailTokens: stages * Math.min(tokenShare, Math.max(4096, previousTokens ?? 0)),
-    tailCalls: cap.calls > stages ? stages : 0,
+    tailCalls: stages,
     nextMs,
     inFlightMs,
     tailMs: stages * Math.min(timeShare, nextMs),
@@ -221,8 +226,4 @@ export function recordUsage(r: Run, d: Dispatch, call: number, usage: TokenUsage
   d.usage += delta
 }
 
-// Only the process settlement path and recovery after a verified exit release a reservation.
-export function settleTurn(d: Dispatch) {
-  const turn = d.turns?.at(-1)
-  if (turn && turn.ended === undefined) turn.ended = now()
-}
+export { settleTurn } from './store.ts'

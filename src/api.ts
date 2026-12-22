@@ -39,7 +39,7 @@ const config = {
 }
 function tool(name: string, description: string, fields: Json, required: string[] = [], readOnly = true) {
   return {
-    name: 'orche_' + name,
+    name: 'orchr_' + name,
     description,
     inputSchema: {
       type: 'object',
@@ -179,12 +179,12 @@ export async function doctor(store: Store, quick = false) {
       checks.providers[a] = { ...checks.providers[a], issue: errorText(e) }
     }
   }
-  checks.hook = store.pref('currentModel') || '尚未观察到当前项目的 /orche 会话，请运行 /hooks 确认启用。'
+  checks.hook = store.pref('currentModel') || '尚未观察到当前项目的 /orchr 会话，请运行 /hooks 确认启用。'
   checks.statusline = statusConfig('inspect')
   return checks
 }
 export async function invoke(name: string, input: Json) {
-  assert(!process.env.ORCHE_WORKER, '工作会话不可发起递归编排')
+  assert(!process.env.ORCHR_WORKER, '工作会话不可发起递归编排')
   const def = tools.find((t) => t.name === name)
   assert(def, '未知工具')
   obj(input)
@@ -193,18 +193,18 @@ export async function invoke(name: string, input: Json) {
   for (const name of ['list', 'compareBase', 'quick'])
     if (Object.hasOwn(input, name)) assert(typeof input[name] === 'boolean', name + ' 必须是布尔值')
   const dir = nearest(exactProject(input.project))
-  if (name === 'orche_statusline') return statusConfig(input.action)
-  const reading = name === 'orche_view' || name === 'orche_report'
+  if (name === 'orchr_statusline') return statusConfig(input.action)
+  const reading = name === 'orchr_view' || name === 'orchr_report'
   const s = reading ? Store.reader(dir) : new Store(dir)
   if (!s) {
-    assert(name === 'orche_view', '未找到运行记录。请用 /orche 加开发目标开始。')
-    return input.list ? '本项目暂无运行。' : '本项目没有找到运行，使用 /orche 加目标开始。'
+    assert(name === 'orchr_view', '未找到运行记录。请用 /orchr 加开发目标开始。')
+    return input.list ? '本项目暂无运行。' : '本项目没有找到运行，使用 /orchr 加目标开始。'
   }
   try {
     switch (name) {
-      case 'orche_doctor':
+      case 'orchr_doctor':
         return await doctor(s, input.quick === true)
-      case 'orche_context': {
+      case 'orchr_context': {
         const info = context(s, str(input.goal, '目标', 5000))
         if (!input.reads) return info
         const pages = list(input.reads, 'reads', 6).map((v) => {
@@ -219,15 +219,15 @@ export async function invoke(name: string, input: Json) {
         })
         return { project: dir, base: info.base, dirty: info.dirty, pages }
       }
-      case 'orche_propose':
+      case 'orchr_propose':
         return approval(propose(s, input))
-      case 'orche_view':
+      case 'orchr_view':
         return view(s, input)
-      case 'orche_control':
+      case 'orchr_control':
         return view(s, { run: control(s, input.action, input.run).id })
-      case 'orche_send':
+      case 'orchr_send':
         return sendMessage(s, input)
-      case 'orche_team': {
+      case 'orchr_team': {
         if (input.settings) s.setPref('team', settings(team(s), input.settings))
         const cfg = team(s)
         return {
@@ -237,7 +237,7 @@ export async function invoke(name: string, input: Json) {
           notice: '只影响以后提交的方案。',
         }
       }
-      case 'orche_report':
+      case 'orchr_report':
         return report(s, s.get(input.run))
     }
   } finally {

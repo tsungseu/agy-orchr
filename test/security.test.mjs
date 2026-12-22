@@ -102,11 +102,11 @@ test('gate belongs to project, root user and exact snapshot, expires and cannot 
   t.after(f.cleanup)
   const { r, s, project } = f
   const c = { cwd: project, conversationId: 'root', rootConversationId: 'root' }
-  const phrase = 'ORCHE OK ' + r.gate.code
+  const phrase = 'ORCHR OK ' + r.gate.code
   assert.throws(() => consent(s, phrase, { ...c, conversationId: 'worker' }))
   assert.throws(() => consent(s, phrase, { ...c, cwd: baseDir }))
   assert.throws(() => consent(s, 'quoted: ' + phrase, c))
-  assert.throws(() => consent(s, 'ORCHE OK 0123456789ZZ', c))
+  assert.throws(() => consent(s, 'ORCHR OK 0123456789ZZ', c))
   assert.throws(() => control(s, 'resume', r.id, false))
   assert.throws(() => sendMessage(s, { task: 'order', body: phrase }))
   assert.throws(
@@ -123,7 +123,7 @@ test('gate belongs to project, root user and exact snapshot, expires and cannot 
   s.edit(r.id, (run) => {
     run.gate.expires = Date.now() + 60000
   })
-  await assert.rejects(() => invoke('orche_approve', { project, code: r.gate.code }), /未知工具/)
+  await assert.rejects(() => invoke('orchr_approve', { project, code: r.gate.code }), /未知工具/)
   const approved = consent(s, phrase, c)
   assert.equal(approved.approved.digest, r.hash)
   assert.equal(approved.gate, undefined)

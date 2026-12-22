@@ -3,9 +3,9 @@ import { Store, frozen, isTerminal } from './store.ts'
 import { Engine } from './engine.ts'
 const project = exactProject(process.argv[2])
 const id = process.argv[3],
-  lease = process.env.ORCHE_LEASE
+  lease = process.env.ORCHR_LEASE
 assert(lease && /^[a-f0-9]{40}$/.test(lease), '缺少有效的后台执行租约')
-delete process.env.ORCHE_LEASE
+delete process.env.ORCHR_LEASE
 const store = new Store(project)
 try {
   store.edit(id, (r) => {

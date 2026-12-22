@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import {
   allowed,
   assert,
@@ -17,7 +18,7 @@ import {
   atomic,
 } from './common.ts'
 import { exe, sync } from './process.ts'
-import type { Result, Task, Run } from './types.ts'
+import type { Result, Task, Run, WriteFile, WriteStep, WriteTarget } from './types.ts'
 
 const safeGit = [
   '-c',
@@ -29,9 +30,9 @@ const safeGit = [
   '-c',
   'commit.gpgsign=false',
   '-c',
-  'user.name=Agy Orche',
+  'user.name=Agy Orchr',
   '-c',
-  'user.email=orche@localhost.invalid',
+  'user.email=orchr@localhost.invalid',
   '-c',
   'diff.external=',
   '-c',
@@ -44,11 +45,12 @@ const safeGit = [
   '--no-optional-locks',
   '--literal-pathspecs',
 ]
+const gitEnv = () => ({ ...minimalEnv(), GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1' })
 export function git(dir: string, ...args: string[]) {
   return sync(exe('git'), [...safeGit, ...args], dir, {
     timeout: 90000,
     maxBuffer: 64 * 1024 * 1024,
-    env: { ...minimalEnv(), GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1' },
+    env: gitEnv(),
   }).stdout.replace(/\r?\n$/, '')
 }
 export const head = (dir: string) => git(dir, 'rev-parse', '--verify', 'HEAD')
@@ -103,7 +105,7 @@ export function checkoutEvidence(r: Run) {
     changedPaths: changed(dir, r.plan.base),
     remoteCount: git(src, 'remote').split('\n').filter(Boolean).length,
     publication:
-      'Orche uses only local git operations; no push, main-branch merge, release or PR is performed by the engine.',
+      'Orchr uses only local git operations; no push, main-branch merge, release or PR is performed by the engine.',
   }
 }
 export function projectInfo(dir: string) {
@@ -114,21 +116,25 @@ export function projectInfo(dir: string) {
   )
   return { base: head(dir), dirty: dirty(dir) }
 }
-export function branchName(id: string, task: string) {
-  return 'orche/' + id + '/' + task
+function namespace(id: string, delivery?: string) {
+  // The approved plan fixes the legacy branch and worktree paths. Never infer them from a checkout.
+  return delivery === 'orche/' + id + '/delivery' ? 'orche' : 'orchr'
+}
+export function branchName(id: string, task: string, delivery?: string) {
+  return namespace(id, delivery) + '/' + id + '/' + task
 }
 export function treeBase() {
   return fs.existsSync(path.join(home, '.codex'))
     ? path.join(home, '.codex', 'worktrees')
     : path.join(dataRoot, 'worktrees')
 }
-export function treePath(root: string, project: string, id: string, task: string) {
+export function treePath(root: string, project: string, id: string, task: string, delivery?: string) {
   const short =
     path
       .basename(project)
       .replace(/[^a-zA-Z0-9_\u4e00-\u9fa5.-]/g, '-')
       .slice(0, 42) || 'repo'
-  return path.join(root, 'orche-' + id + '-' + task, short)
+  return path.join(root, namespace(id, delivery) + '-' + id + '-' + task, short)
 }
 export function addTree(project: string, base: string, tree: string, branch: string) {
   assert(!fs.existsSync(tree), '工作树已存在，拒绝覆盖 ' + tree)
@@ -320,7 +326,7 @@ export function filesForContext(
     omitted: Math.max(0, names.length - files.length),
   }
 }
-export function checkEdits(tree: string, paths: string[], edits: Result['edits']) {
+export function checkEdits(tree: string, paths: string[], edits: Result['edits'], steps?: WriteStep[]) {
   assert(edits.length <= 48, '一次修改项超过限制')
   const pending = new Map<string, string>(),
     before = new Map<string, string>(),
@@ -360,10 +366,12 @@ export function checkEdits(tree: string, paths: string[], edits: Result['edits']
       replace = edit.replace.replace(/\r\n/g, '\n')
     if (find === '') {
       assert(current === '', '仅新建或空文件支持空匹配 ' + name)
+      steps?.push({ name, at: 0, remove: 0, insert: replace })
       pending.set(name, replace)
     } else {
       const pos = current.indexOf(find)
       assert(pos >= 0 && current.indexOf(find, pos + 1) === -1, '补丁上下文须唯一匹配 ' + name)
+      steps?.push({ name, at: pos, remove: find.length, insert: replace })
       pending.set(name, current.slice(0, pos) + replace + current.slice(pos + find.length))
     }
   }
@@ -373,58 +381,283 @@ export function checkEdits(tree: string, paths: string[], edits: Result['edits']
     prior: before.get(name)!,
   }))
 }
-export function applyAndCommit(t: Task, edits: Result['edits']) {
-  const tree = t.tree!
-  assert(!dirty(tree) && head(tree) === t.base, '写入前工作树发生变化，保留现场')
-  const changes = checkEdits(tree, t.paths, edits)
-  for (const { name, content, prior } of changes) {
-    const dest = checkedFile(tree, name)
-    assert((fs.existsSync(dest) ? hash(fs.readFileSync(dest)) : '') === prior, '文件在写入前已变化 ' + name)
-    mkdir(path.dirname(dest))
-    checkedFile(tree, name)
-    if (!prior) {
-      fs.writeFileSync(dest, content, { flag: 'wx', mode: 0o644 })
-    } else {
-      const mode = fs.statSync(dest).mode & 0o777
-      atomic(dest, content)
-      if (process.platform !== 'win32') fs.chmodSync(dest, mode)
+// Compute the clean Git blob from the validated bytes, independently of the real index.
+function expectedBlob(dir: string, name: string, content: string) {
+  const result = spawnSync(exe('git'), [...safeGit, 'hash-object', '--path=' + name, '--stdin'], {
+    cwd: dir,
+    env: gitEnv(),
+    input: content,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 90000,
+  })
+  const oid = result.stdout?.trim() ?? ''
+  assert(result.status === 0 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid), '无法计算文件对象 ' + name)
+  return oid
+}
+function checkIgnored(dir: string, name: string) {
+  // check-ignore accepts literal file names and reports a non-match with status 1.
+  const args = safeGit.filter((arg) => arg !== '--literal-pathspecs')
+  const result = spawnSync(exe('git'), [...args, 'check-ignore', '--quiet', '--', name], {
+    cwd: dir,
+    env: gitEnv(),
+    windowsHide: true,
+    timeout: 90000,
+  })
+  assert(result.status !== 0, 'Git 忽略了目标文件 ' + name + '，请核对忽略规则后恢复')
+  assert(result.status === 1 && !result.error, '无法核实 Git 忽略规则 ' + name)
+}
+export function planPatch(t: Task, edits: Result['edits']) {
+  const dir = t.tree!
+  assert(!dirty(dir) && head(dir) === t.base, '写入前工作树发生变化，保留现场')
+  const steps: WriteStep[] = []
+  const files = checkEdits(dir, t.paths, edits, steps).map(({ name, content, prior }) => {
+    const entry = git(dir, 'ls-tree', '-z', t.base!, '--', name)
+    const match = /^(100644|100755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(entry)
+    assert(prior ? match && match[3] === name : !entry, '目标与基线不符，保留现场 ' + name)
+    if (prior) {
+      const raw = fs.readFileSync(checkedFile(dir, name), 'utf8')
+      assert(hash(raw) === prior && expectedBlob(dir, name, raw) === match![2], '基线内容已变化 ' + name)
+    }
+    return {
+      name,
+      prior,
+      after: hash(content),
+      mode: match?.[1] ?? '100644',
+      before: match?.[2] ?? '',
+      blob: expectedBlob(dir, name, content),
+    }
+  })
+  return { files, steps }
+}
+function checkOperation(dir: string) {
+  const admin = path.resolve(dir, git(dir, 'rev-parse', '--git-dir'))
+  for (const name of [
+    'index.lock',
+    'MERGE_HEAD',
+    'CHERRY_PICK_HEAD',
+    'REVERT_HEAD',
+    'rebase-merge',
+    'rebase-apply',
+  ])
+    assert(!fs.existsSync(path.join(admin, name)), '存在未完成的 Git 操作 ' + name)
+}
+function fileState(dir: string, file: WriteFile) {
+  const dest = checkedFile(dir, file.name)
+  const st = fs.statSync(dest, { throwIfNoEntry: false })
+  assert(!st || (st.isFile() && st.size <= 8 * 1024 * 1024), '目标文件类型或大小发生变化 ' + file.name)
+  if (st && process.platform !== 'win32')
+    assert(!!(st.mode & 0o100) === (file.mode === '100755'), '文件执行权限发生变化 ' + file.name)
+  const bytes = st ? fs.readFileSync(dest) : undefined
+  return { dest, st, bytes, digest: bytes ? hash(bytes) : '' }
+}
+function checkContents(t: Task, files: WriteFile[]) {
+  for (const file of files)
+    assert(fileState(t.tree!, file).digest === file.after, '文件内容与写入清单不符 ' + file.name)
+}
+function checkCandidate(t: Task, files: WriteFile[], tree: string) {
+  const dir = t.tree!
+  const names = changed(dir, t.base!, tree)
+  verifyPaths(names, t.paths)
+  const expected = files.filter((file) => file.before !== file.blob).map((file) => file.name)
+  assert(names.length === expected.length && names.every((n) => expected.includes(n)), '提交路径与清单不符')
+  if (!files.length) return
+  const entries = git(dir, 'ls-tree', '-z', tree, '--', ...files.map((file) => file.name)).split('\0')
+  for (const file of files)
+    assert(
+      entries.includes(file.mode + ' blob ' + file.blob + '\t' + file.name),
+      '提交内容不符 ' + file.name,
+    )
+}
+function checkStatus(dir: string, files: WriteFile[], staged: boolean) {
+  const rows = git(dir, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all')
+  for (const row of rows.split('\0').filter(Boolean)) {
+    assert(
+      files.some((file) => file.name === row.slice(3)),
+      '发现清单之外的改动 ' + row.slice(3),
+    )
+    if (staged) assert(row[1] === ' ', '发现未暂存或冲突的改动 ' + row.slice(3))
+  }
+}
+export function stagePatch(t: Task, files: WriteFile[], steps: WriteStep[], seal: string): WriteTarget {
+  const dir = t.tree!
+  assert(head(dir) === t.base, '写入基线 HEAD 已变化')
+  checkOperation(dir)
+  verifyPaths(
+    files.map((file) => file.name),
+    t.paths,
+  )
+  checkStatus(dir, files, false)
+  const names = files.map((file) => file.name)
+  const index = new Map<string, string>()
+  if (names.length) {
+    for (const line of git(dir, 'ls-files', '--stage', '-z', '--', ...names)
+      .split('\0')
+      .filter(Boolean)) {
+      const [entry, name] = line.split('\t')
+      assert(!index.has(name) && names.includes(name), '索引中存在冲突或路径歧义')
+      index.set(name, entry)
     }
   }
-  if (changes.length) {
-    git(tree, 'add', '--', ...changes.map((c) => c.name))
-    const names = git(tree, 'diff', '--cached', '--name-only', '-z', '--no-renames', '--')
-      .split('\0')
-      .filter(Boolean)
-    verifyPaths(names, t.paths)
-    if (names.length)
-      git(
-        tree,
-        'commit',
-        '--no-verify',
-        '--quiet',
-        '-m',
-        'orche(' + t.id + '): ' + clip(t.title.replace(/[\r\n]/g, ' '), 120),
-      )
+  // Validate every preimage, including ignored and partially staged files, before changing any file.
+  const pending = files.flatMap((file) => {
+    if (!file.prior) checkIgnored(dir, file.name)
+    const { digest, bytes } = fileState(dir, file)
+    const entry = index.get(file.name) ?? ''
+    const before = file.before ? file.mode + ' ' + file.before + ' 0' : ''
+    const after = file.mode + ' ' + file.blob + ' 0'
+    assert(entry === before || (digest === file.after && entry === after), '索引已有人工改动 ' + file.name)
+    if (digest === file.after) return []
+    assert(digest === file.prior, '工作区已有人工改动 ' + file.name)
+    const raw = bytes?.toString('utf8') ?? ''
+    let text = raw.replace(/\r\n/g, '\n')
+    for (const step of steps.filter((step) => step.name === file.name)) {
+      assert(step.at >= 0 && step.at + step.remove <= text.length, '写入位置超出原文件')
+      text = text.slice(0, step.at) + step.insert + text.slice(step.at + step.remove)
+    }
+    const content = raw.includes('\r\n') ? text.replace(/\n/g, '\r\n') : text
+    assert(hash(content) === file.after, '重建内容与原写入意图不符 ' + file.name)
+    return [{ file, content }]
+  })
+  for (const { file, content } of pending) {
+    const { dest, st, digest } = fileState(dir, file)
+    assert(digest === file.prior, '文件在写入前已变化 ' + file.name)
+    mkdir(path.dirname(dest))
+    checkedFile(dir, file.name)
+    if (!st) fs.writeFileSync(dest, content, { flag: 'wx', mode: 0o644 })
+    else {
+      atomic(dest, content)
+      if (process.platform !== 'win32') fs.chmodSync(dest, st.mode & 0o777)
+    }
   }
-  assert(!dirty(tree), '提交后仍有未确认的变更，暂停处理')
-  verifyPaths(changed(tree, t.base!), t.paths)
-  return head(tree)
+  checkContents(t, files)
+  assert(head(dir) === t.base, '暂存前 HEAD 已变化')
+  if (names.length) git(dir, 'add', '--', ...names)
+  checkStatus(dir, files, true)
+  checkContents(t, files)
+  const tree = git(dir, 'write-tree')
+  checkCandidate(t, files, tree)
+  if (tree === git(dir, 'rev-parse', t.base + '^{tree}')) return { tree, commit: t.base! }
+  // An unreachable object is harmless. Persist its exact identity before moving the branch.
+  const commit = git(
+    dir,
+    'commit-tree',
+    tree,
+    '-p',
+    t.base!,
+    '-m',
+    'orchr(' + t.id + '): ' + clip(t.title.replace(/[\r\n]/g, ' '), 120),
+    '-m',
+    writeTrailer(t, seal),
+  )
+  return { tree, commit }
 }
-export function integrate(tree: string, commit: string, expected: string, scope: string[]) {
-  if (head(tree) !== expected) {
-    // Reconcile an already completed merge after a crash or a manual conflict resolution.
-    assert(
-      !dirty(tree) &&
-        git(tree, 'merge-base', head(tree), commit) === commit &&
-        git(tree, 'merge-base', head(tree), expected) === expected,
-      '交付分支发生额外变化，请检查',
+function writeTrailer(t: Task, seal: string) {
+  return (t.branch?.startsWith('orche/') ? 'Orche-Write: ' : 'Orchr-Write: ') + seal
+}
+export function publishPatch(
+  t: Task,
+  files: WriteFile[],
+  target: WriteTarget,
+  seal: string,
+  published: boolean,
+  guard: () => void,
+) {
+  const dir = t.tree!
+  const { tree, commit } = target
+  checkOperation(dir)
+  const current = head(dir)
+  assert(current === commit || (!published && current === t.base), 'HEAD 不是已记录的候选提交')
+  assert(git(dir, 'write-tree') === tree, '暂存树与已记录候选树不符')
+  checkStatus(dir, files, true)
+  checkContents(t, files)
+  checkCandidate(t, files, tree)
+  const raw = git(dir, '--no-replace-objects', 'cat-file', 'commit', commit)
+  const headers = raw.split('\n\n', 1)[0].split('\n')
+  assert(headers[0] === 'tree ' + tree, '提交树与写入证据不符')
+  if (commit !== t.base) {
+    const parents = headers.filter((line) => line.startsWith('parent '))
+    assert(parents.length === 1 && parents[0] === 'parent ' + t.base, '候选提交的父提交不符')
+    assert(raw.trimEnd().endsWith('\n' + writeTrailer(t, seal)), '候选提交缺少写入标识')
+  }
+  guard()
+  if (current !== commit) {
+    const branch = git(dir, 'branch', '--show-current')
+    assert(branch && (!t.branch || branch === t.branch), '写入分支发生变化')
+    git(dir, 'update-ref', '-m', 'orchr write ' + seal, 'refs/heads/' + branch, commit, t.base!)
+  }
+  assert(head(dir) === commit && !dirty(dir), '提交后工作树发生变化')
+  checkContents(t, files)
+  return commit
+}
+export function applyAndCommit(t: Task, edits: Result['edits']) {
+  const { files, steps } = planPatch(t, edits)
+  if (!files.length) return t.base!
+  const seal = hash(JSON.stringify([t.id, t.dispatch, t.base, files]))
+  const target = stagePatch(t, files, steps, seal)
+  return publishPatch(t, files, target, seal, false, () => {})
+}
+export function checkDelivery(r: Run, expected?: string) {
+  const dir = r.tree
+  assert(
+    dir &&
+      r.head &&
+      dir === treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery', r.plan.delivery) &&
+      r.plan.delivery === branchName(r.id, 'delivery', r.plan.delivery),
+    '交付工作树或分支与原方案不符，保留现场',
+  )
+  checkTree(r.plan.project, dir, r.plan.delivery, expected)
+  checkOperation(dir)
+  assert(!dirty(dir), '交付工作树有改动或合并冲突，请先检查 ' + dir)
+  return dir
+}
+export function integrate(
+  tree: string,
+  commit: string,
+  expected: string,
+  scope: string[],
+  context?: { base: string; resume: boolean; guard: () => void },
+) {
+  checkOperation(tree)
+  assert(!dirty(tree), '交付工作树有改动或合并冲突，请先检查 ' + tree)
+  const current = head(tree)
+  const included = (ref: string) =>
+    ref === expected || git(tree, '--no-replace-objects', 'merge-base', expected, ref) === ref
+  if (context) assert(included(context.base), '任务基线不属于原交付分支历史')
+  if (current === expected) {
+    if (included(commit)) {
+      assert(!context || commit === context.base, '原交付分支已包含目标提交，无法核实本次合并')
+      return expected
+    }
+    context?.guard()
+    assert(head(tree) === expected, '合并前交付分支发生变化')
+    git(
+      tree,
+      '--no-replace-objects',
+      'merge',
+      '--no-ff',
+      '--no-edit',
+      '--no-verify',
+      '--no-overwrite-ignore',
+      commit,
     )
   } else {
-    assert(!dirty(tree), '交付工作树有改动或合并冲突，请先检查 ' + tree)
-    if (commit !== expected) git(tree, 'merge', '--no-ff', '--no-edit', '--no-verify', commit)
+    assert(context?.resume && commit !== context.base, '交付分支发生额外变化，请检查')
   }
-  verifyPaths(changed(tree, expected), scope)
-  return head(tree)
+  // A descendant can contain unrelated commits. Only the exact ordered parents establish this merge.
+  const merged = head(tree)
+  const parents = git(tree, '--no-replace-objects', 'cat-file', 'commit', merged)
+    .split('\n\n', 1)[0]
+    .split('\n')
+    .filter((line) => line.startsWith('parent '))
+  assert(
+    parents.length === 2 && parents[0] === 'parent ' + expected && parents[1] === 'parent ' + commit,
+    '合并提交的父提交与原交付位置或目标提交不符',
+  )
+  checkOperation(tree)
+  assert(!dirty(tree) && head(tree) === merged, '合并后交付工作树发生变化')
+  verifyPaths(changed(tree, expected, merged), scope)
+  return merged
 }
 export function graphOverview(dir: string, goal: string) {
   if (!fs.existsSync(path.join(dir, '.codegraph'))) return ''

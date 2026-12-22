@@ -243,7 +243,7 @@ export function providerEnv(agent: Agent) {
   const common: NodeJS.ProcessEnv = {
     ...includeEnv(envCore),
     ...networkEnv(),
-    ORCHE_WORKER: '1',
+    ORCHR_WORKER: '1',
     NO_COLOR: '1',
     GIT_TERMINAL_PROMPT: '0',
   }

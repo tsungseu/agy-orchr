@@ -206,7 +206,7 @@ const agy: Driver = (q, io) => {
   fs.writeFileSync(file, JSON.stringify(q.schema), { mode: 0o600 })
   const args = [
     '--agent',
-    'orche-reader',
+    'orchr-reader',
     '--model',
     q.spec.model,
     '--input-format',
@@ -239,7 +239,7 @@ const agy: Driver = (q, io) => {
         model = e.init?.model || ''
         session = e.conversation_id || ''
         checkModel(model, q.spec.model)
-        io.emit('connected', 'agy · ' + (model || '未报告模型') + ' · orche-reader')
+        io.emit('connected', 'agy · ' + (model || '未报告模型') + ' · orchr-reader')
       } else if (e.event === 'step_update') {
         const s = e.step_update
         if (s?.step_type === 'tool' && s.state === 'DONE') {
@@ -384,7 +384,7 @@ function codex(q: Invocation, io: Channel, totals: Map<string, TokenUsage>): Ret
       io.send({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agy_orche', title: 'Agy Orche', version: '0.1.0' } },
+        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.0' } },
       })
     },
     receive(e) {
@@ -396,7 +396,7 @@ function codex(q: Invocation, io: Channel, totals: Map<string, TokenUsage>): Ret
       if (e.id !== undefined && e.method) {
         // Worker RPCs may never grant themselves shell, edits, external MCP access or approval.
         if (e.method.endsWith('/requestApproval')) io.send({ id: e.id, result: { decision: 'decline' } })
-        else io.send({ id: e.id, error: { code: -32601, message: 'Unsupported by Orche worker' } })
+        else io.send({ id: e.id, error: { code: -32601, message: 'Unsupported by Orchr worker' } })
         io.fail('Codex 请求超出授权范围 ' + e.method)
         return
       }
@@ -482,7 +482,7 @@ const catalogue: Driver = (q, io) => {
       io.send({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agy_orche', title: 'Agy Orche', version: '0.1.0' } },
+        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.0' } },
       })
     },
     receive(v) {
@@ -500,7 +500,7 @@ const catalogue: Driver = (q, io) => {
       }
       assert(
         entry,
-        'Codex 模型目录未列出 ' + q.spec.model + '，请用 /orche team 指定本账户可用的模型标识。',
+        'Codex 模型目录未列出 ' + q.spec.model + '，请用 /orchr team 指定本账户可用的模型标识。',
       )
       const efforts = (entry.supportedReasoningEfforts || [])
         .map((a: Json) => a.reasoningEffort)

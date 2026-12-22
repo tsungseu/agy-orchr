@@ -23,12 +23,12 @@ const files = [
 ]
 const cross = process.argv.includes('--cross-review')
 const goal = cross
-  ? '/orche 用 cross-review 模板审查当前示例。请用 orche_context 查看基线及文件，只读制定方案后用 orche_propose 等我确认。' +
+  ? '/orchr 用 cross-review 模板审查当前示例。请用 orchr_context 查看基线及文件，只读制定方案后用 orchr_propose 等我确认。' +
     '先用 compareBase=true 复现原有失败。只安排一个 codex 实施任务 checkout，只修 subtotal 乘数量和 canReserve 库存边界，暂不改其他函数。' +
     'paths 精确为 src/order.js、src/stock.js、test/order.test.js、test/stock.test.js，额外只读 README.md。' +
     '全新的 Gemini 复审全部业务规则，找出剩余缺陷和漏测，然后交给 Codex 修复、补回归测试、最终签收。' +
     '验收包含 README 的三个规则、交付测试通过、原工作区不变。唯一测试命令为 ["node","--test"]，仅交付本地分支。禁止执行命令、写入或代替用户发出批准。'
-  : '/orche 使用 parallel 模板给结算示例制订修复方案，请先调用 orche_context，只读分析并调用 orche_propose，等待确认。' +
+  : '/orchr 使用 parallel 模板给结算示例制订修复方案，请先调用 orchr_context，只读分析并调用 orchr_propose，等待确认。' +
     'compareBase=true，先保存基线测试。两个无依赖的任务分别为 order 由 codex 只修 subtotal 乘数量，paths 为 src/order.js 和 test/order.test.js，' +
     'stock 由 claude 只修库存边界，paths 为 src/stock.js 和 test/stock.test.js。都可额外读取 README.md。实施时不要修其他函数。' +
     '新的 Gemini 审查会话核对 README 的全部三条业务规则及遗漏的边界，再由 Codex 做复核、必要的修复、补回归测试并签收。' +
@@ -57,7 +57,7 @@ function prepare() {
 async function plan(project) {
   const settings = {
     permissions: {
-      allow: ['orche_context', 'orche_propose', 'orche_view'].map((k) => 'mcp(agy-orche_orche/' + k + ')'),
+      allow: ['orchr_context', 'orchr_propose', 'orchr_view'].map((k) => 'mcp(agy-orchr_orchr/' + k + ')'),
       deny: ['command(*)', 'write_file(*)'],
     },
   }
@@ -105,7 +105,7 @@ async function plan(project) {
     const r = s.maybe()
     assert.ok(
       success && code === 0 && r?.state === 'pending',
-      '未生成待确认方案，请在该示例目录使用 agy 重新检查 /orche-view 和 /orche doctor。',
+      '未生成待确认方案，请在该示例目录使用 agy 重新检查 /orchr-view 和 /orchr doctor。',
     )
     console.log('\n' + approval(r))
     console.log('\n请进入该示例仓库的 agy 主会话，核对服务、模型、范围和预算，再自行发出确认语。')

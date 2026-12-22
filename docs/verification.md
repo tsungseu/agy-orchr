@@ -8,8 +8,8 @@ npm run format:check
 npm run check
 npm test
 npm run package
-agy plugin validate --strict ./dist/agy-orche
-agy plugin validate --strict ./dist/agy-orche.zip
+agy plugin validate --strict ./dist/agy-orchr
+agy plugin validate --strict ./dist/agy-orchr.zip
 ```
 
 `npm test` 会先打包，再逐个执行测试文件。模型服务使用可控的测试替身。Git 工作树、SQLite、Node 测试进程、标准输入输出和打包后的 MCP、钩子、状态栏均走本机实现。测试会生成 `.accept/unit-*` 临时数据，结束时仅移除属于本次测试且无修改的工作树。Windows 上每种 Git 检查都需要启动本地进程，整套测试可能持续数分钟。
@@ -22,6 +22,16 @@ agy plugin validate --strict ./dist/agy-orche.zip
 | `test/security.test.mjs` | 目录边界、凭据、参数白名单、授权门、过期派工、SQLite 事务及快照 |
 | `test/protocol.test.mjs` | CLI 解析、断网、限流、权限拒绝、进程中断、MCP 与钩子 |
 | `test/guards.test.mjs` | 包脚本固定、身份与提交核对、项目绑定、状态栏还原 |
+| `test/lifecycle.test.mjs` | 后台安全阶段退出、旧派工隔离、恢复与调用及时间预留 |
+| `test/checkpoint.test.mjs` | 提交前后中断、证据恢复、人工改动保护及消息回执去重 |
+| `test/integration.test.mjs` | 并发冲突后停止新回合，人工合并后先核验原对象 |
+| `test/inbox.test.mjs` | 同伴答复、35,929 字节队列、失效重发及未处理消息保留 |
+| `test/handoff.test.mjs` | 57,508 字节交接、68,987 字节重整或保留、复审提交及逐项证据 |
+| `test/diagnostics.test.mjs` | 有效与失效审批、并行待办、只读状态栏、提交覆盖、回合和临时目录故障注入 |
+
+诊断用例通过模拟短暂占用、持续占用和 Git 注销后遗留空目录来复现清理故障。只有 `test/fixture.mjs` 处理本次夹具创建的临时仓库，先核对路径、目录身份、Git 登记、分支和脏状态。Git 注销后，原目录必须未重定向且为空，删除失败时最多额外重试 3 次，每次重新核实。持续失败、无关异常、身份变化或非空目录均报错。不会递归清场，也不对生产工作树执行这套操作。
+
+按命令退出码分别核对基线和交付测试。基线失败仅作修复前对照。故障注入结果不能代替 Windows 实机复验，模拟 CLI 回报不能证明供应商实际模型或上游路由。
 
 ## 实际模型运行
 
@@ -39,9 +49,9 @@ npm run accept -- --live --cross-review
 npm run accept -- --live
 ```
 
-3. 进入脚本输出的示例目录并打开 agy。离线准备时，先使用 `/model` 选择模型，再粘贴脚本输出的目标。`--live` 仅发送规划请求，默认选择 `gemini-4-neon-xhigh`。已生成方案时直接 `/orche-view`。确认范围、模型、命令和额度，之后单独发送确认语。
+3. 进入脚本输出的示例目录并打开 agy。离线准备时，先使用 `/model` 选择模型，再粘贴脚本输出的目标。`--live` 仅发送规划请求，默认选择 `gemini-4-neon-xhigh`。已生成方案时直接 `/orchr-view`。确认范围、模型、命令和额度，之后单独发送确认语。
 4. 观察基线为 8 项中 6 项通过。初次实施只允许处理小计和库存两个函数。即使此时 8 项全部通过，独立审查仍应发现 `shippingFee(5000)` 没有免运费。修复时补上边界测试，确认所有回归通过。
-5. 在没有未完成的前台操作后，退出启动任务的 agy 再重新进入原示例目录。核对运行编号一致。可在任务尚未完成时使用 `/orche send` 补充已批准范围内的要求。用 `/orche-view` 查看回执和接管情况。
+5. 在没有未完成的前台操作后，退出启动任务的 agy 再重新进入原示例目录。核对运行编号一致。可在任务尚未完成时使用 `/orchr send` 补充已批准范围内的要求。用 `/orchr-view` 查看回执和接管情况。
 6. 交付后从源码根目录执行 `npm run accept -- --verify "<示例仓库绝对路径>"`。该检查读取本机持久记录，核对实际执行者、并行时段、验收结果、提交和原工作区。源码压缩包中的原始示例不含既往运行数据库。对于他人提供的证据包，应使用下列独立复验方式。
 
 ## 独立复验交付包

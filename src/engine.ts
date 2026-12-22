@@ -1,16 +1,29 @@
 import path from 'node:path'
 import { existsSync as exists } from 'node:fs'
 import { alive, assert, errorText, hash, mkdir, now, uid } from './common.ts'
-import { budgetGate, gateReason, hasWork, held, openTaskGates, wakeGated } from './gates.ts'
+import { budgetGate, gateReason, hasWork, held, openTaskGates, requeue, wakeGated } from './gates.ts'
 import { adapter } from './adapters.ts'
+import {
+  beginMerge,
+  beginWrite,
+  finishWrite,
+  pendingMerge,
+  pendingWrite,
+  saveResult,
+  verifyMerge,
+} from './checkpoint.ts'
 import { contextStamp, lostSession, mailLimit, resumeSession, selectMail, validSession } from './context.ts'
 import type { Continuation } from './context.ts'
 import {
   executionEvidence,
+  handoffOverflow,
+  maxTurns,
   requestedContext,
   resultFor,
   resultSchema,
+  reviewLimit,
   serious,
+  signoffBase,
   stagePrompt,
 } from './contract.ts'
 import {
@@ -18,6 +31,7 @@ import {
   applyAndCommit,
   branchName,
   changed,
+  checkDelivery,
   checkTree,
   checkoutEvidence,
   diff,
@@ -31,7 +45,7 @@ import {
 import { runTest } from './execute.ts'
 import { reviewCycle, stage } from './plan.ts'
 import { verifyProvider } from './process.ts'
-import { current, frozen, isTerminal, Store } from './store.ts'
+import { boundChild, current, dispatchIdle, frozen, isTerminal, Store, uniqueDispatch } from './store.ts'
 import {
   admit,
   budget,
@@ -53,6 +67,7 @@ interface Options {
 }
 const local = (t: Task) => ['test', 'integrate', 'verify', 'baseline'].includes(t.kind)
 export function readyTasks(r: Run) {
+  if (r.mergeIntent) return []
   const done = new Set(r.tasks.filter((t) => t.state === 'done').map((t) => t.id))
   const running = r.tasks.filter((t) => t.state === 'running')
   let slots = r.plan.settings.parallelism - running.length
@@ -69,6 +84,18 @@ export function readyTasks(r: Run) {
   }
   return ready
 }
+function markStarting(d: Dispatch, call?: number) {
+  const child = d.child!
+  assert(
+    d.pid === undefined && (child.phase === 'not-started' || child.phase === 'exited'),
+    '上一个派工进程尚未确认退出',
+  )
+  // Replace the previous exit evidence before every spawn, including subsequent test commands.
+  child.phase = 'starting'
+  child.call = call
+  delete child.pid
+  d.pid = -1
+}
 class TurnDeferred extends Error {}
 class QualityFailure extends Error {}
 function quality(ok: unknown, message: string) {
@@ -76,6 +103,10 @@ function quality(ok: unknown, message: string) {
 }
 function hasRepairCommit(fix: Task | undefined) {
   return !!fix?.base && !!fix.commit && fix.commit !== fix.base
+}
+function checkInbox(store: Store, r: Run, active?: Task) {
+  const pending = r.tasks.find((t) => t !== active && store.hasNewInput(r.id, t.id, ''))
+  assert(!pending, '任务 ' + pending?.id + ' 仍有未处理的关键邮件，拒绝签收')
 }
 function checkSignoff(r: Run) {
   const review = r.tasks.filter((t) => t.kind === 'review').at(-1)
@@ -90,6 +121,16 @@ function checkSignoff(r: Run) {
     '质量检查未通过，本轮修复提交尚未完成集成或与当前交付提交不一致',
   )
   quality(!serious(fix?.result), '质量检查未通过，修复复核仍有阻塞项')
+  // Legacy runs have no recorded review commit. Never infer one from a later HEAD.
+  quality(
+    !review?.reviewedCommit || review.reviewedCommit === (repaired ? fix?.base : r.head),
+    '质量检查未通过，独立复审提交与本轮修复基线或交付提交不一致',
+  )
+  const signed = r.tasks.filter((t) => t.kind === 'signoff').at(-1)
+  quality(
+    signed?.state !== 'done' || !signed.reviewedCommit || signed.reviewedCommit === r.head,
+    '质量检查未通过，签收核对提交与当前交付提交不一致',
+  )
   const verify = r.tasks.filter((t) => t.kind === 'verify').at(-1)
   quality(
     verify?.state === 'done' &&
@@ -107,6 +148,7 @@ export class Engine {
   private delivered = new Map<string, Set<string>>()
   private mailRoom = new Map<string, number>()
   private lastBeat = 0
+  private draining = false
   readonly store: Store
   readonly id: string
   readonly lease: string
@@ -138,7 +180,42 @@ export class Engine {
     })
   }
   private track(d: Dispatch, t: Task, fn: (r: Run, task: Task, dispatch: Dispatch) => void) {
-    return this.edit((r) => fn(r, current(r, t.id, d.id), r.dispatches.find((a) => a.id === d.id)!))
+    return this.edit((r) => {
+      const task = current(r, t.id, d.id)
+      const rec = r.dispatches.find((a) => a.id === d.id)!
+      const leaseTag = hash(this.lease)
+      assert(uniqueDispatch(r, task, rec), '派工与当前执行租约不匹配')
+      if (rec.child === undefined) {
+        // A fresh in-memory dispatch can be bound exactly once. SQLite reloads
+        // produce distinct objects and cannot qualify as a new launch.
+        assert(
+          rec === d &&
+            task === t &&
+            r.id === this.id &&
+            r.state === 'running' &&
+            r.owner?.pid === process.pid &&
+            !!this.lease &&
+            r.owner.nonce === this.lease &&
+            r.releasedLeaseTag === undefined &&
+            r.releasedOwnerPid === undefined &&
+            task.started === undefined &&
+            task.ended === undefined &&
+            !task.session &&
+            !task.inputClosed &&
+            rec.usage === 0 &&
+            Object.getPrototypeOf(rec) === Object.prototype &&
+            Reflect.ownKeys(rec).length === 3 &&
+            ['id', 'task', 'usage'].every((key) => Object.hasOwn(rec, key)),
+          '派工与当前执行租约不匹配',
+        )
+        frozen(r)
+        rec.started = now()
+        rec.leaseTag = leaseTag
+        rec.child = { phase: 'not-started', dispatch: rec.id, task: task.id, leaseTag }
+      }
+      assert(boundChild(rec, leaseTag), '派工与当前执行租约不匹配')
+      fn(r, task, rec)
+    })
   }
   private note(type: string, text: string, t?: Task, artifact?: string) {
     this.store.event(this.id, type, text, {
@@ -163,16 +240,27 @@ export class Engine {
     if (call === undefined)
       this.track(d, t, (r, _task, rec) => {
         assert(r.state !== 'stopping' && !isTerminal(r), '用户已请求停止')
+        if (this.draining || r.mergeIntent) throw new TurnDeferred()
         budget(r)
-        rec.pid = -1
+        markStarting(rec)
       })
     let proc: Live | undefined
     let settled = false
     try {
       proc = start()
       this.processes.set(d.id, proc)
+      const pid = proc.pid
       this.track(d, t, (_r, _task, rec) => {
-        rec.pid = proc?.pid ?? -1
+        const child = rec.child!
+        assert(
+          child.phase === 'starting' && child.call === call && child.pid === undefined && rec.pid === -1,
+          '派工启动记录或 PID 已变化',
+        )
+        if (pid !== undefined) {
+          assert(Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff, '派工 PID 无效')
+          child.phase = 'running'
+          rec.pid = child.pid = pid
+        }
       })
       const result = await proc.result
       settled = true
@@ -191,11 +279,24 @@ export class Engine {
       throw e
     } finally {
       this.processes.delete(d.id)
-      if (!proc || settled) {
+      // A thrown start has no settlement witness. Native Live.result settles on close.
+      // A PID-less Live can finish in this lease but cannot prove a subprocess exit after a crash.
+      if (proc && settled) {
+        const pid = proc.pid
         this.track(d, t, (_r, _task, rec) => {
-          const pid = proc?.pid
-          assert(pid === undefined || (pid > 0 && !alive(pid)), '派工进程仍存活或 PID 未确认')
-          if (call !== undefined) settleTurn(rec)
+          const child = rec.child!
+          assert(
+            child.call === call &&
+              child.pid === pid &&
+              rec.pid === (pid ?? -1) &&
+              (pid === undefined ? child.phase === 'starting' : child.phase === 'running' && !alive(pid)),
+            '派工进程仍存活或 PID 未确认',
+          )
+          if (call !== undefined) {
+            assert(rec.turns?.at(-1)?.call === call, '派工回合已变化')
+            settleTurn(rec)
+          }
+          child.phase = 'exited'
           delete rec.pid
         })
       }
@@ -330,46 +431,53 @@ export class Engine {
     let previous: Continuation | undefined
     const ids = new Set<string>()
     this.delivered.set(d.id, ids)
-    for (let turn = 0; turn < 6; turn++) {
+    for (let turn = 0; turn < maxTurns; turn++) {
       const r = this.check(t, d)
       // An already admitted turn may settle while paused. A continuation needs new admission.
-      if (r.state !== 'running' || r.budget?.stop) throw new TurnDeferred()
+      if (this.draining || r.mergeIntent || r.state !== 'running' || r.budget?.stop)
+        throw new TurnDeferred()
       const active = current(r, t.id, d.id)
       assert(active.agent === spec.agent, '派工适配器发生变化')
       const dir = active.tree || r.tree!
       const stamp = contextStamp(r, active)
       if (lastStamp && stamp !== lastStamp) extra = ''
       lastStamp = stamp
-      const prior = agent.capabilities?.resume && typeof agent.resume === 'function' ? previous : undefined
+      const canResume = agent.capabilities?.resume && typeof agent.resume === 'function'
+      const prior = canResume ? previous : undefined
       const session = resumeSession(r, active, prior)
       if (!session) ids.clear()
-      const selected = selectMail(s.inbox(this.id, t.id, session ? d.id : '', true), (m) =>
-        this.mailText(m),
-      )
-      const prompt = stagePrompt(s, r, active, selected.mail, extra, dir, prior)
+      const selected = selectMail(s.inbox(this.id, t.id, ids, true), (m) => this.mailText(m), true)
+      assert(!selected.more || canResume, '关键邮件超过单轮容量，适配器不支持续聊，已保留未处理要求')
+      const prompt = stagePrompt(s, r, active, selected.mail, extra, dir, prior, selected.more)
       const promptBytes = Buffer.byteLength(prompt)
       let call = 0,
         timeout = 0
       this.track(d, t, (run, task, rec) => {
+        if (this.draining || run.mergeIntent) return
         assert(contextStamp(run, task) === stamp, '准入前任务上下文已变化')
         if (session) assert(resumeSession(run, task, prior) === session, '续聊会话已失效')
         const ticket = reserveTurn(run, task, rec, promptBytes)
         if (!ticket) return
         call = ticket.call
         timeout = ticket.timeout
-        rec.pid = -1
+        markStarting(rec, call)
         rec.preflightMatched = true
         rec.turns!.at(-1)!.contextMode = session ? 'delta' : 'full'
         this.note(
           'turn',
-          '第 ' + (turn + 1) + ' 回合 · ' + spec.agent + ' / ' + spec.model + ' ' + spec.effort,
+          `第 ${turn + 1} 回合 · 本轮后剩余 ${maxTurns - turn - 1}/${maxTurns} 回合 · ` +
+            spec.agent +
+            ' / ' +
+            spec.model +
+            ' ' +
+            spec.effort,
           t,
         )
       })
       if (!call) throw new TurnDeferred()
       // Suppress concurrent steering of the same rows while the CLI is starting.
       for (const id of selected.ids) ids.add(id)
-      this.mailRoom.set(d.id, mailLimit - selected.bytes)
+      this.mailRoom.set(d.id, selected.more ? 0 : mailLimit - selected.bytes)
       const q = {
         cwd,
         spec,
@@ -423,6 +531,17 @@ export class Engine {
         continue
       }
       const out = resultFor(res.data, active)
+      previous = returned ? { dispatch: d.id, session: returned, stamp } : undefined
+      if (selected.more) {
+        // Do not publish a partial answer, open a gate, close input or prepare a write.
+        // The last admitted batch still has a delivery receipt, but no continuation.
+        if (turn + 1 >= maxTurns) break
+        if (previous) {
+          this.note('replay', '仍有未读关键邮件，下轮续发，本轮结果未应用', t)
+          extra = ''
+        } else this.note('context-reset', 'CLI 未返回有效会话，下轮从首批完整重发', t)
+        continue
+      }
       if (out.kind === 'decision') {
         this.track(d, t, (run, task, rec) => {
           budget(run)
@@ -430,25 +549,64 @@ export class Engine {
         })
         return out
       }
-      previous = returned ? { dispatch: d.id, session: returned, stamp } : undefined
       let wait = '',
-        more = false
-      this.track(d, t, (run, task) => {
+        more = false,
+        overflow = '',
+        cannotRetry = false
+      this.track(d, t, (run, task, rec) => {
         budget(run)
-        more = out.kind === 'result' && s.hasNewInput(this.id, t.id, d.id)
+        const excess = handoffOverflow(run, task, out)
+        if (excess) {
+          assert(run.head, '审查交接缺少交付提交')
+          const { draft, possible, ...details } = excess
+          const artifacts: string[] = []
+          // Store.artifact clips at 512 Ki characters. Preserve every fragment
+          // of the normalized evidence and never split a surrogate pair.
+          for (let start = 0; start < draft.length; ) {
+            let end = Math.min(draft.length, start + 256 * 1024)
+            if (end < draft.length && /[\uD800-\uDBFF]/.test(draft.charAt(end - 1))) end--
+            artifacts.push(s.artifact(run.id, task, 'handoff-overflow', draft.slice(start, end)))
+            start = end
+          }
+          task.handoff = { ...details, commit: run.head, artifacts }
+          cannotRetry = !possible || turn + 1 >= maxTurns
+          overflow =
+            `关键审查材料交接至 ${details.target} 时组合 JSON 为 ${details.bytes}/${reviewLimit} UTF-8 字节，` +
+            (possible
+              ? cannotRetry
+                ? '本派工回合已用尽，无法完整传递'
+                : '请在本任务剩余回合内重整，保留全部意见和证据'
+              : '既有材料与必要意见已超过容量，无法完整传递') +
+            '，已保留证据 @' +
+            artifacts.join(' @')
+          this.note('handoff-overflow', overflow, task, artifacts[0])
+          return
+        }
+        more = out.kind === 'result' && s.hasNewInput(this.id, t.id, ids)
         // A superseded patch may still carry the first answer to a waiting peer.
         wait = this.receive(run, task, out, more)
         if (more) return
         if (out.kind === 'question') task.result = { ...out, edits: [] }
         else delete task.result
         // Input stays delivered until the task completion transaction commits.
-        if (out.kind === 'result') task.inputClosed = true
+        if (out.kind === 'result') {
+          delete task.handoff
+          task.inputClosed = true
+          if (!task.readOnly && out.verdict !== 'blocked' && out.edits.length)
+            beginWrite(s, run, task, rec, out, [...ids])
+        }
       })
+      if (overflow) {
+        if (cannotRetry) throw new Error(overflow)
+        extra = overflow
+        continue
+      }
       if (out.kind === 'question') {
         if (wait && (await this.awaitPeer(t, d, wait))) {
           extra = 'Your peer answered. Check the thread in mail, then return the complete result.'
           continue
         }
+        if (wait && this.check(t, d).state === 'pausing') throw new TurnDeferred()
         throw new Error(
           '需要答复 ' +
             t.id +
@@ -457,7 +615,12 @@ export class Engine {
         )
       }
       if (out.kind === 'inspect') {
-        extra = requestedContext(dir, out, active.kind === 'dev' ? undefined : r.plan.base)
+        extra = requestedContext(
+          dir,
+          out,
+          active.kind === 'dev' ? undefined : r.plan.base,
+          signoffBase(r, active),
+        )
         this.note(
           'read',
           '读取范围内的文件片段 ' + out.reads.map((a) => a.path + '#' + a.start).join(', '),
@@ -475,7 +638,11 @@ export class Engine {
         throw new Error('模型报告阻塞 · ' + out.summary)
       return out
     }
-    throw new Error('读取或补充指令轮次达到上限，需缩小任务范围')
+    const pending = this.r.tasks.find((a) => a.id === t.id)?.handoff
+    throw new Error(
+      '读取或补充指令轮次达到上限，已保留未处理输入，请检查收件箱并缩小任务范围' +
+        (pending ? '。关键审查材料尚未完成重整，证据 @' + pending.artifacts.join(' @') : ''),
+    )
   }
   private async test(t: Task, d: Dispatch) {
     const r = this.check(t, d),
@@ -506,6 +673,7 @@ export class Engine {
     try {
       const r = this.check(t, d)
       let output: Result | undefined, commit: string | undefined, tests: Task['testResults']
+      let reviewProof: string | undefined
       if (t.kind === 'test' || t.kind === 'verify' || t.kind === 'baseline') tests = await this.test(t, d)
       else if (t.kind === 'integrate') {
         checkTree(r.plan.project, r.tree!, r.plan.delivery, r.head)
@@ -531,14 +699,20 @@ export class Engine {
             ...checkoutEvidence(r),
             executionEvidence: t.kind === 'signoff' ? executionEvidence(this.store, r) : undefined,
           }
+          assert(
+            proof.deliveryClean && proof.deliveredCommit === r.head,
+            '复审或签收前交付提交或工作树发生变化，已保留现场',
+          )
           this.track(d, t, (run, task) => {
-            run.gitEvidence = this.store.artifact(
-              run.id,
-              t,
-              'git-verification',
-              JSON.stringify(proof, null, 2),
+            assert(run.head === proof.deliveredCommit, '生成核验证据时交付提交已变化')
+            reviewProof = this.store.artifact(run.id, t, 'git-verification', JSON.stringify(proof, null, 2))
+            run.gitEvidence = reviewProof
+            this.note(
+              'git',
+              '已核验交付提交 ' + proof.deliveredCommit + '、工作区及变更清单',
+              task,
+              reviewProof,
             )
-            this.note('git', '原提交、交付分支、工作区状态及变更清单已核验', task, run.gitEvidence)
           })
         }
         output = await this.ask(t, d)
@@ -546,41 +720,35 @@ export class Engine {
         if (output.kind === 'decision') return
         budget(this.check(t, d))
         if (!t.readOnly) {
+          if (output.edits.length) {
+            finishWrite(this.store, d.id, (fn) => this.edit(fn))
+            return
+          }
           checkTree(r.plan.project, t.tree!, t.branch!, t.base)
           budget(this.check(t, d))
-          commit = applyAndCommit(t, output.edits)
+          commit = applyAndCommit(t, [])
         }
       }
       this.track(d, t, (run, task, rec) => {
         budget(run)
         assert(run.state !== 'stopping' && !isTerminal(run), '用户已请求停止')
-        if (output) {
-          const { edits, ...report } = output
-          task.result = { ...report, edits: [] }
-          this.note(
-            'result',
-            report.summary,
-            t,
-            this.store.artifact(this.id, t, 'result', JSON.stringify(report, null, 2)),
+        if (reviewProof) {
+          assert(
+            run.head && run.head === r.head && run.gitEvidence === reviewProof,
+            '复审或签收期间交付提交或核验证据发生变化',
           )
-          for (const f of output.findings)
-            this.store.event(
-              this.id,
-              'finding',
-              f.severity + ' ' + f.file + '#' + f.line + ' ' + f.detail + ' · ' + f.evidence,
-              { sender: t.id, task: t.id, dispatch: d.id, to: 'commander' },
-            )
+          checkTree(run.plan.project, run.tree!, run.plan.delivery, run.head)
+          assert(!dirty(run.tree!), '复审或签收期间交付工作树发生变化，已保留现场')
+          task.reviewedCommit = run.head
+          task.reviewProof = reviewProof
         }
+        if (output) saveResult(this.store, run, task, output)
         const passed = tests?.every((test) => test.passed)
         task.passed = passed
         task.commit = commit
         if (tests) {
           task.testedCommit = t.kind === 'baseline' ? r.plan.base : r.head
           task.testResults = tests
-        }
-        if (commit && commit !== t.base) {
-          task.diff = this.store.artifact(this.id, t, 'patch', diff(t.tree!, t.base!, commit))
-          this.note('patch', '提交 ' + commit, t, task.diff)
         }
         task.ended = rec.ended = now()
         rec.outcome = 'completed'
@@ -597,18 +765,24 @@ export class Engine {
       })
     } catch (e) {
       this.track(d, t, (r, task, rec) => {
-        if (e instanceof TurnDeferred && rec.pid === undefined) {
+        if (e instanceof TurnDeferred && dispatchIdle(rec)) {
           rec.ended = task.ended = now()
           rec.outcome = 'paused'
           task.state = 'blocked'
-          this.note('deferred', '已停止新回合，保留未处理指令', task)
+          if (task.handoff) {
+            task.error =
+              `关键审查材料 ${task.handoff.bytes}/${reviewLimit} UTF-8 字节，暂停重整，已保留证据 @` +
+              task.handoff.artifacts.join(' @')
+            if (r.state === 'blocked') r.reason = [r.reason, task.error].filter(Boolean).join('\n')
+          }
+          this.note('deferred', task.error || '已停止新回合，保留未处理指令', task)
           return
         }
         const reason = errorText(e)
         // An unconfirmed process must remain visible to the recovery fence.
-        if (rec.pid === undefined) {
+        if (dispatchIdle(rec)) {
           rec.ended = task.ended = now()
-          rec.outcome = r.state === 'stopping' ? 'cancelled' : 'failed'
+          rec.outcome = rec.write ? 'writing' : r.state === 'stopping' ? 'cancelled' : 'failed'
         }
         task.state = task.result?.kind === 'question' ? 'blocked' : 'failed'
         task.error = reason
@@ -627,25 +801,31 @@ export class Engine {
   private start(t: Task) {
     let d: Dispatch | undefined
     const r = this.edit((r) => {
-      if (r.state !== 'running') return
+      if (this.draining || r.mergeIntent || r.state !== 'running') return
       const task = r.tasks.find((x) => x.id === t.id)!
       assert(task.state === 'queued' && !held(r, task.id), '任务重复派发或仍有决策门')
       if (r.budget?.permit && r.budget.permit.task !== task.id) return
       // A signoff retry is queued before its supplemental verification runs.
-      if (task.kind === 'signoff') checkSignoff(r)
+      if (task.kind === 'signoff') {
+        checkInbox(this.store, r, task)
+        checkSignoff(r)
+      }
       if (!local(task) && !admit(r, task)) return
       if (local(task)) budget(r)
       if (t.kind === 'baseline' || t.kind === 'dev' || t.kind === 'fix') {
         task.base ??= t.kind === 'baseline' ? r.plan.base : r.head
-        task.tree ??= treePath(r.plan.treeRoot, r.plan.project, r.id, t.id)
-        task.branch ??= branchName(r.id, t.id)
+        task.tree ??= treePath(r.plan.treeRoot, r.plan.project, r.id, t.id, r.plan.delivery)
+        task.branch ??= branchName(r.id, t.id, r.plan.delivery)
       }
+      const id = r.budget?.permit?.dispatch ?? uid(8)
+      const leaseTag = hash(this.lease)
       d = {
-        id: r.budget?.permit?.dispatch ?? uid(8),
+        id,
         task: t.id,
         started: now(),
         usage: 0,
-        leaseTag: hash(this.lease),
+        leaseTag,
+        child: { phase: 'not-started', dispatch: id, task: t.id, leaseTag },
       }
       task.dispatch = d.id
       delete task.session
@@ -655,6 +835,8 @@ export class Engine {
       delete task.error
       delete task.result
       delete task.inputClosed
+      delete task.reviewedCommit
+      delete task.reviewProof
       r.dispatches.push(d)
       this.store.event(r.id, 'dispatch', task.title + ' · ' + task.reason, {
         task: t.id,
@@ -670,27 +852,47 @@ export class Engine {
     })
     this.pending.set(t.id, p)
   }
-  private merge(r: Run, t: Task) {
-    const dest = r.tree!,
-      commit = t.commit!
-    checkTree(r.plan.project, dest, r.plan.delivery)
-    checkTree(r.plan.project, t.tree!, t.branch!, commit)
-    const merged = integrate(dest, commit, r.head!, t.paths)
-    const names = changed(dest, r.plan.base)
-    verifyPaths(
-      names,
-      r.plan.tasks.flatMap((x) => x.paths),
-    )
-    const stats = diffStat(dest, r.plan.base)
-    this.edit((run) => {
-      const task = run.tasks.find((x) => x.id === t.id)!
-      assert(task.state === 'ready' && task.commit === commit, '集成记录已变更')
-      run.head = task.merged = merged
-      run.touched = names
-      run.stats = stats
-      task.state = 'done'
-      this.note('merge', t.id + ' → ' + run.plan.delivery + ' · ' + merged, t)
-    })
+  private merge(staged?: Task) {
+    try {
+      // Commit the intent separately so a Git failure or a failed settlement cannot erase it.
+      if (staged) {
+        const saved = this.edit((run) => {
+          if (run.state === 'running') beginMerge(this.store, run, staged)
+        })
+        if (saved.state !== 'running') return
+      }
+      this.edit((run) => {
+        if (run.state !== 'running') return
+        const { t, intent, base } = verifyMerge(this.store, run)
+        const dest = checkDelivery(run, staged ? intent.before : undefined)
+        const merged = integrate(dest, intent.commit, intent.before, t.paths, {
+          base,
+          resume: !staged,
+          guard: () => budget(run),
+        })
+        const names = changed(dest, run.plan.base, merged)
+        verifyPaths(
+          names,
+          run.plan.tasks.flatMap((x) => x.paths),
+        )
+        const stats = diffStat(dest, run.plan.base)
+        checkDelivery(run, merged)
+        budget(run)
+        run.head = t.merged = merged
+        run.touched = names
+        run.stats = stats
+        t.state = 'done'
+        this.store.event(run.id, 'merge', t.id + ' → ' + run.plan.delivery + ' · ' + merged, {
+          task: t.id,
+          dispatch: intent.dispatch,
+          sender: t.id,
+          replyTo: intent.event,
+        })
+        delete run.mergeIntent
+      })
+    } catch (e) {
+      throw new Error('合并中断，保留现场。请核对原目标，在交付工作树解决冲突并提交后恢复。' + errorText(e))
+    }
   }
   private advance(r: Run) {
     const last = r.tasks.at(-1)!
@@ -740,9 +942,10 @@ export class Engine {
         budget(run)
         assert(run.state === 'running' && run.head === r.head, '签收时运行状态发生变化')
         assert(
-          run.dispatches.every((d) => d.ended),
+          run.dispatches.every((d) => d.ended && dispatchIdle(d)),
           '仍有未结算的派工，拒绝交付',
         )
+        checkInbox(this.store, run)
         run.touched = names
         run.state = 'delivered'
         run.finished = now()
@@ -754,37 +957,45 @@ export class Engine {
     } else throw new Error('流程未能确定下一节点')
   }
   private prepare() {
-    const r = this.edit((r) => {
+    let r = this.edit((r) => {
       assert(r.state === 'running', '当前运行不允许派工')
       assert(!r.budget?.stop && !r.qualityBlocked, '预算或质量检查仍处于阻塞状态')
       assert(
-        r.dispatches.every((d) => d.ended && !d.turns?.some((turn) => turn.ended === undefined)),
+        r.dispatches.every((d) => d.ended && dispatchIdle(d)),
         '仍有未结算的派工，请核实 PID 后恢复',
       )
       r.clock ??= now()
       budget(r)
+      pendingMerge(this.store, r)
+      const tree = treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery', r.plan.delivery)
       if (!r.tree) {
-        r.tree = treePath(r.plan.treeRoot, r.plan.project, r.id, 'delivery')
+        assert(!r.mergeIntent, '原合并工作树记录缺失，保留现场')
+        r.tree = tree
         r.head = r.plan.base
       }
+      assert(r.tree === tree && r.head, '原交付位置不符，保留现场')
     })
     if (!exists(r.tree!)) {
-      assert(r.head === r.plan.base, '原交付目录缺失，禁止从旧基线重新派工')
+      assert(!r.mergeIntent && r.head === r.plan.base, '原交付目录缺失，禁止从旧基线重新派工')
       addTree(r.plan.project, r.plan.base, r.tree!, r.plan.delivery)
       this.opts.onTree?.(r.tree!)
       this.note('workspace', '交付分支 ' + r.plan.delivery + ' · ' + r.tree)
     }
-    checkTree(
-      r.plan.project,
-      r.tree!,
-      r.plan.delivery,
-      r.tasks.some((t) => t.state === 'ready') ? undefined : r.head,
-    )
+    // Resolve the recorded target before even replaying a different interrupted write.
+    if (r.mergeIntent) {
+      this.merge()
+      r = this.r
+      if (r.state !== 'running') return
+    }
+    checkDelivery(r, r.head)
+    for (const d of r.dispatches) {
+      if (pendingWrite(d)) finishWrite(this.store, d.id, (fn) => this.edit(fn))
+    }
   }
   private async poll() {
     const r = this.r
     if (r.state === 'stopping') for (const proc of this.processes.values()) proc.cancel()
-    else if (r.state === 'running' && !r.budget?.stop)
+    else if (!this.draining && !r.mergeIntent && r.state === 'running' && !r.budget?.stop)
       for (const t of r.tasks.filter((t) => t.state === 'running' && t.dispatch && !local(t))) {
         const proc = this.processes.get(t.dispatch!)
         if (proc) void this.steer(t, proc).catch(() => {})
@@ -819,9 +1030,13 @@ export class Engine {
           break
         }
         budget(r)
+        if (r.mergeIntent) {
+          this.merge()
+          continue
+        }
         const staged = r.tasks.find((t) => t.state === 'ready')
         if (staged) {
-          this.merge(r, staged)
+          this.merge(staged)
           continue
         }
         const ready = readyTasks(r).filter((t) => !this.pending.has(t.id))
@@ -850,27 +1065,49 @@ export class Engine {
           settled = boundary
           break
         }
+        // A resumed peer may answer while its original sender remains parked.
+        if (r.tasks.some((t) => t.state === 'blocked' && t.result?.kind === 'question')) {
+          this.edit((run) => {
+            if (run.state !== 'running') return
+            for (const task of run.tasks) {
+              if (task.state !== 'blocked' || task.result?.kind !== 'question') continue
+              assert(
+                !held(run, task.id) && this.store.canResumeQuestion(run.id, task.id),
+                '请先用 /orchr send ' + task.id + ' 回复待处理问题，代答同伴问题请指定 replyTo',
+              )
+              requeue(task)
+            }
+          })
+          continue
+        }
         settled = this.advance(r)
         if (settled) break
       }
     } catch (e) {
+      // Fence continuations synchronously, before an in-flight response can resume its ask loop.
+      this.draining = true
       failure = errorText(e)
       qualityBlocked = e instanceof QualityFailure
-      for (const p of this.processes.values()) {
-        try {
-          p.cancel()
-        } catch (cancelError) {
-          this.note('worker-error', errorText(cancelError))
-        }
+      try {
+        this.edit((r) => {
+          if (r.state === 'stopping' || isTerminal(r)) return
+          r.state = 'blocked'
+          delete r.gateWait
+          r.reason = failure
+          if (qualityBlocked) r.qualityBlocked = true
+        })
+        // Existing calls may settle and save their results. poll still honors an explicit stop.
+        while (this.pending.size) await this.poll()
+      } finally {
+        await Promise.allSettled(this.pending.values())
       }
-      await Promise.allSettled(this.pending.values())
     } finally {
       if (!settled) {
         settled = this.edit((r) => {
           if (qualityBlocked) r.qualityBlocked = true
           if (failure !== undefined && r.state !== 'stopping' && !isTerminal(r))
             this.note('blocked', failure)
-          this.store.checkpoint(r, failure)
+          this.store.checkpoint(r, failure === undefined ? undefined : r.reason || failure)
         })
       }
       try {
@@ -880,7 +1117,7 @@ export class Engine {
         this.store.event(
           this.id,
           'worker-error',
-          '报告写入失败，运行记录已保存，可用 /orche report 查看。' + errorText(e),
+          '报告写入失败，运行记录已保存，可用 /orchr report 查看。' + errorText(e),
           { to: 'user' },
         )
       }

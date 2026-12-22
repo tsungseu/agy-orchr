@@ -11,7 +11,7 @@ const ownDir = path.dirname(fileURLToPath(import.meta.url))
 const moduleRoot = path.resolve(ownDir, path.basename(ownDir) === 'shared' ? '../..' : '..')
 export const pluginRoot = process.env.PLUGIN_ROOT || moduleRoot
 export const dataRoot = path.resolve(
-  process.env.PLUGIN_DATA || path.join(home, '.gemini', 'antigravity-cli', 'plugin_data', 'agy-orche'),
+  process.env.PLUGIN_DATA || path.join(home, '.gemini', 'antigravity-cli', 'plugin_data', 'agy-orchr'),
 )
 export const now = () => Date.now()
 export const uid = (length = 10) => crypto.randomBytes(length).toString('hex')

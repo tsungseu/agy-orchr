@@ -247,7 +247,7 @@ export function propose(store: Store, input: Json, resolve: Resolver = resolvePr
     } catch (e) {
       const issue = e instanceof Error ? e.message : String(e)
       throw new Error(
-        issue + '。请运行 /orche doctor。可显式指定可用的替代角色再重新规划，未自动切换 ' + a + '。',
+        issue + '。请运行 /orchr doctor。可显式指定可用的替代角色再重新规划，未自动切换 ' + a + '。',
       )
     }
   }
@@ -333,7 +333,7 @@ export function approval(r: Run) {
   const p = r.plan,
     s = p.settings
   return [
-    'AGY ORCHE   #' + r.id + '   ' + p.template + '   待确认',
+    'AGY ORCHR   #' + r.id + '   ' + p.template + '   待确认',
     '项目  ' + p.project,
     '基线  ' + p.base + (p.dirty ? '  ⚠ 仅使用已提交内容，保留工作区现状' : ''),
     '目标  ' + p.goal,
@@ -397,7 +397,7 @@ export function approval(r: Run) {
     '引擎估算  调用前检查在途预留与后续审查、修复、签收的尾部预留，余量不足时软停。',
     '软停须由根会话用户决定原上限内单次放行或停止。恢复和补验均不能提高硬上限。',
     '分支  ' + p.delivery + '  · 仅本地交付，不推送',
-    '目录  ' + treePath(p.treeRoot, p.project, r.id, 'delivery'),
+    '目录  ' + treePath(p.treeRoot, p.project, r.id, 'delivery', p.delivery),
     '各任务在同级独立工作树执行。外部 CLI 使用自身账户或自定义服务，测试可执行项目代码。仅批准可信仓库。',
     '摘要  ' + r.hash,
   ]
@@ -410,8 +410,8 @@ function confirmation(r: Run) {
   if (!g || r.state !== 'pending') return '此确认已关闭'
   if (!Number.isSafeInteger(g.expires) || g.expires <= now())
     return g.supplement
-      ? '补验确认已过期，请用 /orche reverify 重新申请。'
-      : '方案确认已过期，请用 /orche stop 停止旧方案后重新规划。'
+      ? '补验确认已过期，请用 /orchr reverify 重新申请。'
+      : '方案确认已过期，请用 /orchr stop 停止旧方案后重新规划。'
   const matches = g.supplement
     ? r.head &&
       r.approved?.digest === r.hash &&
@@ -420,5 +420,5 @@ function confirmation(r: Run) {
     : !r.approved && g.digest === r.hash
   if (!matches || hash(JSON.stringify(r.plan)) !== r.hash || !/^[0-9A-F]{12}$/.test(g.code))
     return '审批绑定已失效，请核对方案并重新规划。'
-  return '单独发送以下一行确认，截止 ' + fmtTime(g.expires) + '\nORCHE OK ' + g.code
+  return '单独发送以下一行确认，截止 ' + fmtTime(g.expires) + '\nORCHR OK ' + g.code
 }

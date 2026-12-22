@@ -2,7 +2,7 @@
 // archives on Windows systems that restrict new native executables.
 import { build } from 'esbuild-wasm'
 import { cpSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
-const outdir = 'dist/agy-orche'
+const outdir = 'dist/agy-orchr'
 mkdirSync(outdir, { recursive: true })
 cpSync('plugin', outdir, { recursive: true, force: true })
 const generated = await build({
@@ -17,7 +17,7 @@ const generated = await build({
   splitting: true,
   chunkNames: 'shared/[name]-[hash]',
   legalComments: 'none',
-  banner: { js: '// Agy Orche · ' + JSON.parse(readFileSync('package.json')).version + ' · Node 24+' },
+  banner: { js: '// Agy Orchr · ' + JSON.parse(readFileSync('package.json')).version + ' · Node 24+' },
 })
 const shared = outdir + '/runtime/shared/'
 for (const name of readdirSync(shared)) {

@@ -88,11 +88,11 @@ test('中文入口统一说明预算、压缩和三层确认边界', () => {
     'docs/architecture.md',
     'docs/configuration.md',
     'docs/troubleshooting.md',
-    'plugin/skills/orche/SKILL.md',
-    'plugin/skills/orche-view/SKILL.md',
+    'plugin/skills/orchr/SKILL.md',
+    'plugin/skills/orchr-view/SKILL.md',
   ]) {
     const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8')
-    for (const term of ['70%', '90%', 'UTF-8', '软停', 'ORCHE OK', 'ORCHE DECIDE', '根会话', '代批'])
+    for (const term of ['70%', '90%', 'UTF-8', '软停', 'ORCHR OK', 'ORCHR DECIDE', '根会话', '代批'])
       assert.ok(text.includes(term), `${file} 缺少 ${term}`)
     assert.match(text, /CLI 报告用量（非账单）/)
     assert.match(text, /引擎估算/)

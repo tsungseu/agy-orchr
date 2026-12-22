@@ -33,16 +33,16 @@ test('pinned package scripts, denied network steps and reduced environment', asy
   const p = path.join(project, 'test/env.test.js')
   fs.writeFileSync(
     p,
-    "import test from 'node:test'\nimport assert from 'node:assert/strict'\ntest('sanitized',()=>{assert.equal(process.env.ORCHE_SECRET_FIXTURE,undefined); assert.equal(process.env.npm_config_offline,'true')})",
+    "import test from 'node:test'\nimport assert from 'node:assert/strict'\ntest('sanitized',()=>{assert.equal(process.env.ORCHR_SECRET_FIXTURE,undefined); assert.equal(process.env.npm_config_offline,'true')})",
   )
-  process.env.ORCHE_SECRET_FIXTURE = 'private-fixture-string'
+  process.env.ORCHR_SECRET_FIXTURE = 'private-fixture-string'
   try {
     const [command] = commands(project, 'HEAD', [['node', '--test', 'test/env.test.js']])
     const result = await runTest(project, command, 15000).result
     assert.equal(result.data.ok, true, result.data.text)
     assert.doesNotMatch(result.data.text, /private-fixture-string/)
   } finally {
-    delete process.env.ORCHE_SECRET_FIXTURE
+    delete process.env.ORCHR_SECRET_FIXTURE
   }
 })
 test('host model, readonly planner pages, protected names, source integrity and approval preview', async (t) => {
@@ -51,7 +51,7 @@ test('host model, readonly planner pages, protected names, source integrity and 
   t.after(() => s.close())
   s.setPref('currentModel', { at: Date.now(), model: 'actual-host-model' })
   fs.writeFileSync(path.join(project, 'src/order.js'), 'working changes outside commit')
-  const response = await invoke('orche_context', {
+  const response = await invoke('orchr_context', {
     goal: 'inspect',
     project,
     reads: [{ path: 'src/order.js', start: 3, lines: 1 }],
@@ -59,7 +59,7 @@ test('host model, readonly planner pages, protected names, source integrity and 
   assert.equal(response.dirty, true)
   assert.match(response.pages[0].content, /line.unit/)
   await assert.rejects(
-    () => invoke('orche_context', { project, goal: 'show', reads: [{ path: '.envrc' }] }),
+    () => invoke('orchr_context', { project, goal: 'show', reads: [{ path: '.envrc' }] }),
     /不安全/,
   )
   const proposal = synthetic(project)
@@ -94,7 +94,7 @@ test('a stdio client cannot switch projects or reach control from a worker', (t)
           jsonrpc: '2.0',
           id: i + 1,
           method: 'tools/call',
-          params: { name: 'orche_view', arguments: { project } },
+          params: { name: 'orchr_view', arguments: { project } },
         }),
       )
       .join('\n') + '\n'
@@ -121,7 +121,7 @@ test('a stdio client cannot switch projects or reach control from a worker', (t)
   assert.match(ok.content[0].text, /待确认/)
   assert.equal(denied.isError, true)
   assert.match(denied.content[0].text, /绑定另一工作区/)
-  assert.match(go({ ORCHE_WORKER: '1' })[0].content[0].text, /递归/)
+  assert.match(go({ ORCHR_WORKER: '1' })[0].content[0].text, /递归/)
 })
 test('statusline opt-out preserves newer settings and immutable evidence is correlated with commits', async (t) => {
   const dir = fs.mkdtempSync(path.join(baseDir, 'status-')),

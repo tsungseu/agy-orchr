@@ -55,7 +55,11 @@ export function lostSession(error: unknown) {
 }
 export const encodedSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 export const mailLimit = 32000
-export function selectMail(rows: EventRow[], encode: (row: EventRow) => string) {
+export function selectMail(
+  rows: EventRow[],
+  encode: (row: EventRow) => string,
+  batch = false,
+): { mail: string[]; ids: string[]; bytes: number; more?: boolean } {
   const mail: string[] = []
   const ids: string[] = []
   let bytes = 2
@@ -63,6 +67,8 @@ export function selectMail(rows: EventRow[], encode: (row: EventRow) => string) 
     const body = encode(row)
     const size = encodedSize(body) + (mail.length ? 1 : 0)
     if (mail.length >= 50 || bytes + size > mailLimit) {
+      // Only Engine.ask can carry a partial batch into a verified continuation.
+      if (batch && row.type !== 'note' && mail.length) return { mail, ids, bytes, more: true }
       assert(row.type === 'note', '关键邮件超过单轮容量，已保留未处理指令，请拆分任务或合并要求')
       continue
     }
@@ -77,6 +83,8 @@ export function selectMail(rows: EventRow[], encode: (row: EventRow) => string) 
 // over the same scrubbed, scoped source. No new path syntax or artifact access is needed.
 const fileCursor = 2000000
 const diffCursor = 4000000
+// A signoff may have two independently paged Git ranges for the same path.
+const reviewDiffCursor = 7000000
 const pageBudget = 36000
 type Read = Result['reads'][number]
 type PageKind = 'file' | 'directory' | 'diff'
@@ -90,8 +98,15 @@ function largest(max: number, fits: (n: number) => boolean) {
   }
   return low
 }
-function fitPage(q: Read, kind: PageKind, rows: string[], limit: number) {
-  const cursor = kind === 'diff' ? diffCursor : kind === 'file' && q.start >= fileCursor ? fileCursor : 0
+function fitPage(
+  q: Read,
+  kind: PageKind,
+  rows: string[],
+  limit: number,
+  diffOrigin = diffCursor,
+  maxDiffStart = 10000000,
+) {
+  const cursor = kind === 'diff' ? diffOrigin : kind === 'file' && q.start >= fileCursor ? fileCursor : 0
   let first = cursor ? 0 : q.start - 1
   let offset = cursor ? q.start - cursor : 0
   let column = offset
@@ -117,9 +132,9 @@ function fitPage(q: Read, kind: PageKind, rows: string[], limit: number) {
     const content = entries.join('\n')
     const end = Math.min(rows.length, first + entries.length)
     let nextStart: number | undefined
-    if (partial) nextStart = (kind === 'diff' ? diffCursor : fileCursor) + offset + content.length
+    if (partial) nextStart = (kind === 'diff' ? diffOrigin : fileCursor) + offset + content.length
     else if (end < rows.length)
-      nextStart = kind === 'diff' ? diffCursor + offset + content.length + 1 : end + 1
+      nextStart = kind === 'diff' ? diffOrigin + offset + content.length + 1 : end + 1
     return {
       ...q,
       kind,
@@ -147,24 +162,34 @@ function fitPage(q: Read, kind: PageKind, rows: string[], limit: number) {
   }
   assert(encodedSize(page) <= limit, '补读元数据超过容量，请减少请求项')
   assert(
-    !page.nextStart || page.nextStart <= (kind === 'diff' ? 10000000 : diffCursor - 1),
+    !page.nextStart || page.nextStart <= (kind === 'diff' ? maxDiffStart : diffCursor - 1),
     '补读位置超过协议容量，请拆分文件 ' + q.path,
   )
   return page
 }
-export function contextPages(dir: string, reads: Read[], base?: string) {
+export function contextPages(dir: string, reads: Read[], base?: string, reviewed?: string) {
   assert(reads.length <= 6, '补读请求最多六项')
   let left = pageBudget - 2 - Math.max(0, reads.length - 1)
-  let changes: Set<string> | undefined
+  const manifests = new Map<string, Set<string>>()
   const pages = reads.map((q, index) => {
     const path = rel(q.path)
     const limit = Math.floor(left / (reads.length - index))
     let page: ReturnType<typeof fitPage>
     if (q.start >= diffCursor) {
-      assert(base, '当前任务没有可续读的交付差异')
-      changes ??= new Set(changed(dir, base))
+      const afterReview = !!reviewed && q.start >= reviewDiffCursor
+      const from = afterReview ? reviewed : base
+      assert(base && from, '当前任务没有可续读的交付差异')
+      const changes = manifests.get(from) ?? new Set(changed(dir, from))
+      manifests.set(from, changes)
       assert(changes.has(path), '只能续读清单内的具体变更文件 ' + path)
-      page = fitPage(q, 'diff', diff(dir, base, 'HEAD', [path]).split('\n'), limit)
+      page = fitPage(
+        q,
+        'diff',
+        diff(dir, from, 'HEAD', [path]).split('\n'),
+        limit,
+        afterReview ? reviewDiffCursor : diffCursor,
+        reviewed && !afterReview ? reviewDiffCursor - 1 : 10000000,
+      )
     } else {
       const { kind, rows } = pageRows(dir, path)
       page = fitPage(q, kind, rows, limit)
@@ -175,7 +200,14 @@ export function contextPages(dir: string, reads: Read[], base?: string) {
   return JSON.stringify(pages)
 }
 
-export function scopedDiff(dir: string, base: string, scope: string[], defects: string[] = []) {
+export function scopedDiff(
+  dir: string,
+  base: string,
+  scope: string[],
+  defects: string[] = [],
+  afterReview = false,
+) {
+  const origin = afterReview ? reviewDiffCursor : diffCursor
   const paths = scope.length ? changed(dir, base).filter((p) => allowed(p, scope)) : []
   if (!paths.length) return { paths, text: '' }
   const sections = diff(dir, base, 'HEAD', paths).split(/\n(?=diff --git )/)
@@ -199,7 +231,7 @@ export function scopedDiff(dir: string, base: string, scope: string[], defects: 
         blocks: blocks.length,
         shown,
         truncated: shown < blocks.length,
-        next: shown < blocks.length ? { path, start: diffCursor + offset, lines: 250 } : undefined,
+        next: shown < blocks.length ? { path, start: origin + offset, lines: 250 } : undefined,
       })),
     ) +
     '\n'

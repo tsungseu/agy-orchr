@@ -85,6 +85,16 @@ export interface Task extends Job {
   inputClosed?: boolean
   settledDecisions?: { question: string; decision: string }[]
   testedCommit?: string
+  reviewedCommit?: string
+  reviewProof?: string
+  handoff?: {
+    commit: string
+    target: 'fix' | 'signoff'
+    bytes: number
+    available: number
+    identity: string
+    artifacts: string[]
+  }
   testResults?: { id: string; exit: number; passed: boolean }[]
 }
 export interface TokenUsage {
@@ -151,10 +161,48 @@ export interface BudgetStop {
   dispatch?: string
   forecast?: BudgetForecast
 }
+export interface WriteStep {
+  name: string
+  at: number
+  remove: number
+  insert: string
+}
+export interface WriteFile {
+  name: string
+  prior: string
+  after: string
+  mode: string
+  before: string
+  blob: string
+}
+export interface WriteTarget {
+  tree: string
+  commit: string
+}
+export interface WriteIntent {
+  intent: string
+  seal: string
+  files: WriteFile[]
+  replay: string
+  steps?: WriteStep[]
+  mail: string[]
+  target?: WriteTarget & { proof: string }
+  published?: string
+  result?: string
+}
 export interface Dispatch {
   id: string
   task: string
+  write?: WriteIntent
   leaseTag?: string
+  child?: {
+    phase: 'not-started' | 'starting' | 'running' | 'exited'
+    dispatch: string
+    task: string
+    leaseTag: string
+    call?: number
+    pid?: number
+  }
   gateDigest?: string
   started: number
   ended?: number
@@ -193,6 +241,8 @@ export interface Run {
   gitEvidence?: string
   approved?: { at: number; digest: string; by: string }
   owner?: { pid: number; nonce: string; heartbeat: number }
+  releasedLeaseTag?: string
+  releasedOwnerPid?: number
   started?: number
   elapsed: number
   clock?: number
@@ -207,6 +257,13 @@ export interface Run {
   gates?: DecisionGate[]
   gateWait?: boolean
   qualityBlocked?: boolean
+  mergeIntent?: {
+    task: string
+    dispatch: string
+    commit: string
+    before: string
+    event: string
+  }
   head?: string
   tree?: string
   reason?: string

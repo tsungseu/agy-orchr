@@ -200,21 +200,43 @@ test('interrupted worker is fenced, unknown PID blocks recovery, stop cancels na
   const f = fixture(single)
   t.after(f.cleanup)
   const { s, r } = f
+  const ownerPid = 199999999
+  const childPid = 199999998
+  for (const pid of [ownerPid, childPid]) {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  }
   s.edit(r.id, (v) => {
-    v.owner = { nonce: 'expired', pid: 199999999, heartbeat: Date.now() - 60000 }
-    v.tasks[1].state = 'running'
-    v.tasks[1].dispatch = 'expired-dispatch'
+    v.owner = { nonce: 'expired', pid: ownerPid, heartbeat: Date.now() - 60000 }
+    const order = v.tasks.find((task) => task.id === 'order')
+    order.state = 'running'
+    order.dispatch = 'expired-dispatch'
     v.dispatches.push({
-      id: 'expired-dispatch',
-      task: v.tasks[1].id,
+      id: order.dispatch,
+      task: order.id,
       pid: -1,
       usage: 0,
       started: Date.now() - 80000,
     })
   })
   assert.throws(() => control(s, 'resume', r.id, false), /PID/)
+  for (const [workerPid, pid, reason] of [
+    [process.pid, childPid, /后台仍在运行/],
+    [0, childPid, /PID/],
+    [ownerPid, undefined, /PID/],
+    [ownerPid, process.pid, /PID/],
+    [ownerPid, ownerPid, /PID/],
+  ]) {
+    s.edit(r.id, (v) => {
+      v.owner.pid = workerPid
+      v.dispatches[0].pid = pid
+    })
+    const before = s.get(r.id)
+    assert.throws(() => control(s, 'resume', r.id, false), reason)
+    assert.deepEqual(s.get(r.id), before)
+  }
   s.edit(r.id, (v) => {
-    v.dispatches[0].pid = 199999999
+    v.owner.pid = ownerPid
+    v.dispatches[0].pid = childPid
   })
   control(s, 'resume', r.id, false)
   const lease = uid()
@@ -329,7 +351,7 @@ test('baseline failures stay separate; a denied signoff gets only one read-only 
   assert.throws(renew)
   assert.throws(
     () =>
-      consent(s, 'ORCHE OK ' + renewed.gate.code, {
+      consent(s, 'ORCHR OK ' + renewed.gate.code, {
         cwd: f.project,
         conversationId: 'child',
         rootConversationId: 'root-user',

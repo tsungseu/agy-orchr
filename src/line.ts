@@ -33,12 +33,12 @@ export function statusText(input: Json) {
   const stop = snap.budgetStop === 'soft' ? ' 软停' : snap.budgetStop === 'hard' ? ' 硬停' : ''
   const gates =
     Number.isSafeInteger(snap.pendingGates) && snap.pendingGates >= 0
-      ? snap.gatesUntil && snap.gatesUntil <= now()
-        ? '  门控待复核'
-        : `  待决门 ${snap.pendingGates}`
+      ? snap.pendingGates > 0 && (!Number.isSafeInteger(snap.gatesUntil) || snap.gatesUntil <= now())
+        ? '  门控待复核 · 请查 /orchr-view'
+        : `  待决门 ${snap.pendingGates}（快照）`
       : ''
   return (
-    'Orche  #' +
+    'Orchr  #' +
     snap.id +
     '  ● ' +
     snap.running.length +
@@ -77,15 +77,26 @@ export function statusConfig(
   const command = quote(process.execPath) + ' ' + quote(src)
   const marker = { type: 'command', command, enabled: true, stack_with_default: true }
   const own = before?.command === command
-  if (action === 'inspect')
+  if (action === 'inspect') {
+    const active = !!(own && before.enabled !== false)
+    const hasExisting = !!before?.command && !own
+    const state = hasExisting
+      ? '已有自定义状态栏，保留原命令，可手动组合输出。'
+      : active
+        ? '已配置 Orchr 状态栏，实际刷新由宿主控制。'
+        : own
+          ? 'Orchr 状态栏配置已禁用。'
+          : '尚未配置 Orchr 状态栏。'
+    const runtime = fs.existsSync(src) ? '' : '状态栏运行组件缺失，请核对安装。'
     return {
-      active: !!(own && before.enabled !== false),
-      hasExisting: !!before?.command && !own,
+      active,
+      hasExisting,
       template: marker,
-      info: '可选。使用 orche_statusline enable 启用，disable 还原。已有自定义状态栏时手动组合输出。',
+      info: '只读检查，未修改设置。' + state + runtime + '使用 /orchr-view 核对最新进度。',
     }
+  }
   if (action === 'enable') {
-    if (own && before.enabled !== false) return 'Orche 状态栏已经启用。'
+    if (own && before.enabled !== false) return 'Orchr 状态栏已经启用。'
     assert(!before?.command || own, '已存在自定义状态栏，未覆盖。请通过 inspect 查看组合命令。')
     assert(!fs.existsSync(record), '检测到未还原的已有备份，未修改设置。')
     mkdir(path.dirname(file))
@@ -98,7 +109,7 @@ export function statusConfig(
   } else {
     assert(action === 'disable', '状态栏仅支持 inspect、enable、disable')
     const saved = readJSON(record)
-    if (!saved) return '无 Orche 状态栏备份，保持原设置。'
+    if (!saved) return '无 Orchr 状态栏备份，保持原设置。'
     assert(
       saved.file === file && JSON.stringify(saved.marker) === JSON.stringify(before),
       '状态栏已被其他程序更新，请手动检查，未覆盖',
@@ -109,6 +120,6 @@ export function statusConfig(
   atomic(file, JSON.stringify(settings, null, 2) + '\n')
   if (action === 'disable') fs.unlinkSync(record)
   return action === 'enable'
-    ? '已启用，重启 agy 生效。卸载前请执行 /orche statusline disable。'
+    ? '已启用，重启 agy 生效。卸载前请执行 /orchr statusline disable。'
     : '原有状态栏已恢复。'
 }

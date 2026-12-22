@@ -117,17 +117,17 @@ test('MCP lifecycle, schema, inaccessible approval and pagination; status line r
       { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
       { method: 'notifications/initialized' },
       { id: 2, method: 'tools/list' },
-      { id: 3, method: 'tools/call', params: { name: 'orche_view', arguments: { project } } },
-      { id: 4, method: 'tools/call', params: { name: 'orche_approve', arguments: { project } } },
+      { id: 3, method: 'tools/call', params: { name: 'orchr_view', arguments: { project } } },
+      { id: 4, method: 'tools/call', params: { name: 'orchr_approve', arguments: { project } } },
       {
         id: 5,
         method: 'tools/call',
-        params: { name: 'orche_control', arguments: { project, action: 'resume' } },
+        params: { name: 'orchr_control', arguments: { project, action: 'resume' } },
       },
       {
         id: 6,
         method: 'tools/call',
-        params: { name: 'orche_context', arguments: { project, goal: 'test', shell: 'bad' } },
+        params: { name: 'orchr_context', arguments: { project, goal: 'test', shell: 'bad' } },
       },
     ]
       .map((p) => JSON.stringify({ jsonrpc: '2.0', ...p }))
@@ -145,7 +145,7 @@ test('MCP lifecycle, schema, inaccessible approval and pagination; status line r
   assert.equal(output.length, 6)
   assert.equal(output[0].result.protocolVersion, '2025-06-18')
   assert.equal(output[1].result.tools.length, 9)
-  assert.match(output[2].result.content[0].text, /ORCHE OK/)
+  assert.match(output[2].result.content[0].text, /ORCHR OK/)
   for (const item of output.slice(3)) assert.equal(item.result.isError, true)
   assert.equal(f.s.get().state, 'pending')
   const result = spawnSync(process.execPath, [path.join(runtime, 'status.mjs')], {
@@ -166,21 +166,22 @@ test('hook rejects non-human channels, quoted approval and cross-session replay'
     cwd: f.project,
     conversationId: 'main',
     rootConversationId: 'main',
-    lastUserInput: 'ORCHE OK ' + f.r.gate.code,
+    lastUserInput: 'ORCHR OK ' + f.r.gate.code,
   }
   for (const diff of [
     { worker: true },
     { conversationId: 'delegated' },
     { lastUserInput: 'quoted ' + base.lastUserInput },
+    { lastUserInput: 'ORCHE OK ' + f.r.gate.code },
     { hookEventName: 'PostInvocation' },
-    { lastUserInput: 'ORCHE OK DEADBEEF1234' },
+    { lastUserInput: 'ORCHR OK ' + 'DEADBEEF1234' },
   ]) {
     const env = {
       ...minimalEnv(),
       PLUGIN_ROOT: process.env.PLUGIN_ROOT,
       PLUGIN_DATA: process.env.PLUGIN_DATA,
     }
-    if (diff.worker) env.ORCHE_WORKER = '1'
+    if (diff.worker) env.ORCHR_WORKER = '1'
     const p = spawnSync(
       process.execPath,
       ['--disable-warning=ExperimentalWarning', path.join(runtime, 'hook.mjs')],
