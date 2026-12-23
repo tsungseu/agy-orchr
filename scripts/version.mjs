@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { root, slug, verifyInstalled } from './release-tree.mjs'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const slug = 'agy-orchr'
 const title = 'Agy Orchr'
 const plan = 'release-versions.json'
 const inputs = new Set()
@@ -48,7 +45,7 @@ function options() {
       base = value.toLowerCase()
     } else {
       assert(args[i] === '--installed' && !dir && value?.trim() && !value.startsWith('-'))
-      dir = path.resolve(value)
+      dir = value
       assert(!dir.startsWith(path.sep + path.sep))
     }
   }
@@ -185,37 +182,6 @@ function checkBase(base, versions, index) {
   } else assert(old === initial[0])
 }
 
-function inventory(dir, version, expected) {
-  const drive = path.parse(dir).root
-  let current = drive
-  for (const part of dir.slice(drive.length).split(path.sep)) {
-    current = path.join(current, part)
-    assert(fs.lstatSync(current).isDirectory())
-  }
-  assert(fs.lstatSync(path.join(dir, 'plugin.json')).isFile())
-  const files = new Map()
-  function walk(folder, prefix) {
-    for (const name of fs.readdirSync(folder)) {
-      const full = path.join(folder, name)
-      const rel = prefix + name
-      const stat = fs.lstatSync(full)
-      assert(!stat.isSymbolicLink() && !name.startsWith('.'))
-      if (stat.isDirectory()) {
-        walk(full, rel + '/')
-        continue
-      }
-      assert(stat.isFile() && stat.nlink === 1)
-      assert(!files.has(rel) && (!expected || expected.has(rel)))
-      const bytes = fs.readFileSync(full)
-      if (rel === 'plugin.json') plugin(JSON.parse(bytes.toString('utf8')), version)
-      files.set(rel, createHash('sha256').update(bytes).digest('hex'))
-    }
-  }
-  walk(dir, '')
-  assert(files.has('plugin.json'))
-  return files
-}
-
 let stage = '参数'
 try {
   const { base, dir, next } = options()
@@ -234,10 +200,7 @@ try {
     checkBase(base, versions, index)
     if (dir) {
       stage = '全局安装与构建产物'
-      const dist = path.join(root, 'dist', slug)
-      assert(path.relative(dist, dir))
-      const expected = inventory(dist, version)
-      assert.deepEqual(inventory(dir, version, expected), expected)
+      verifyInstalled(dir, version)
     }
   }
 } catch {

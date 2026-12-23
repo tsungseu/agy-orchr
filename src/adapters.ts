@@ -384,7 +384,7 @@ function codex(q: Invocation, io: Channel, totals: Map<string, TokenUsage>): Ret
       io.send({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.0' } },
+        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.5' } },
       })
     },
     receive(e) {
@@ -482,7 +482,7 @@ const catalogue: Driver = (q, io) => {
       io.send({
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.0' } },
+        params: { clientInfo: { name: 'agy_orchr', title: 'Agy Orchr', version: '0.2.5' } },
       })
     },
     receive(v) {

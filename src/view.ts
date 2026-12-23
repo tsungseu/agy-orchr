@@ -8,6 +8,7 @@ import { exhausted, forecast } from './budget.ts'
 import { hasWork, held, isPendingGate } from './gates.ts'
 import { maxTurns } from './contract.ts'
 import { pendingWrite } from './checkpoint.ts'
+import { eventPage, summary } from './summary.ts'
 
 const states: Record<string, string> = {
   pending: '待批准',
@@ -209,8 +210,11 @@ function contextLines(r: Run, task?: string) {
   if (lines.length === 2) lines.push('  暂无模型派工记录')
   return lines
 }
-function gateLines(s: Store, r: Run, task?: string, interactive = false) {
-  const gates = (r.gates ?? []).filter((g) => !task || g.task === task || g.kind === 'budget')
+function gateLines(s: Store, r: Run, task?: string, interactive = false, notices?: string[]) {
+  const compact = notices !== undefined
+  const gates = (r.gates ?? []).filter(
+    (g) => (!compact || g.status === 'pending') && (!task || g.task === task || g.kind === 'budget'),
+  )
   if (!gates.length) return []
   const safe = (value: string) => hideCodes(r, scrub(value).replace(/\s+/g, ' '))
   const lines = ['人工决策 · 任务门仅冻结目标及下游，运行级预算门暂停新调用']
@@ -226,7 +230,8 @@ function gateLines(s: Store, r: Run, task?: string, interactive = false) {
     }
     if (!isPendingGate(r, g)) {
       const reason = g.expires <= now() ? '已过期（只读判定）' : '绑定失效或暂不可用'
-      lines.push(`  ${label} · ${reason}，请核对门控记录`)
+      const target = notices ?? lines
+      target.push(`  ${label} · ${reason}，请核对门控记录`)
       continue
     }
     const locked = !!(hardBudget(r) || qualityLocked(r))
@@ -240,7 +245,9 @@ function gateLines(s: Store, r: Run, task?: string, interactive = false) {
       for (const option of options) lines.push(`ORCHR DECIDE ${g.code} ${option.id}`)
     }
   }
+  if (compact && lines.length === 1) return []
   lines.push('  同选重放保留首次决策，钩子返回回执，不另计次数。冲突选择拒收。')
+  if (compact) return lines
   const audit = s.decisionHistory(r.id, task)
   if (audit.length) {
     lines.push('  冲突、拒收与重放记录（最近 5 条）')
@@ -481,7 +488,10 @@ function nextStep(s: Store, r: Run) {
       : '尚未记录后台进程，请核实启动情况，确认没有重复派工后可用 /orchr resume 继续。'
   return '核对原因、待处理消息和旧派工后，可用 /orchr resume 继续。'
 }
-export function view(s: Store, input: Json = {}) {
+export function view(s: Store | undefined, input: Json = {}) {
+  const { mode = 'full' } = input
+  assert(['full', 'summary', 'events'].includes(mode), '未知的查看模式 mode')
+  if (!s) return input.list ? '本项目暂无运行。' : '本项目没有找到运行，使用 /orchr 加目标开始。'
   if (input.list)
     return (
       s
@@ -507,17 +517,41 @@ export function view(s: Store, input: Json = {}) {
       b.slice(offset, offset + 12000)
     )
   }
-  const interactive = input.since === undefined && (!input.run || s.maybe()?.id === r.id)
-  if (r.state === 'pending' && !input.task && interactive) return approval(r)
+  const timeline = mode === 'events' || input.since !== undefined
+  const interactive = !timeline && (!input.run || s.maybe()?.id === r.id)
+  if (r.state === 'pending' && !input.task && interactive) {
+    const sheet = approval(r)
+    if (mode === 'full' || (r.gate && sheet.endsWith('\nORCHR OK ' + r.gate.code))) return sheet
+  }
   const tasks = r.tasks.filter((t) => !input.task || t.id === input.task)
   assert(tasks.length, '任务不存在')
-  const ev = s.events(
-    r.id,
-    num(input.since ?? 0, 0, Number.MAX_SAFE_INTEGER, 'since'),
-    num(input.limit ?? (input.task ? 30 : 10), 1, 100, 'limit'),
-    input.task,
-    input.since === undefined,
-  )
+  const since = num(input.since ?? 0, 0, Number.MAX_SAFE_INTEGER, 'since')
+  const limit = num(input.limit ?? (input.task && mode === 'full' ? 30 : 10), 1, 100, 'limit')
+  if (mode === 'summary') {
+    const { calls, minutes, tokens } = r.plan.settings
+    const counters = [calls, minutes, tokens, r.calls, r.elapsed, r.tokens]
+    const budget = counters.every(Number.isFinite)
+      ? budgetLines(r)
+      : ['预算及 CLI 用量未知，预警、在途预留与尾部预留未知']
+    const reviews = r.tasks.filter(reviewed).map((t) => `${t.id} ${reviewLine(t, r)}`)
+    const questions = s.questions(r.id, input.task)
+    const next = nextStep(s, r)
+    const notices: string[] = []
+    const gates = gateLines(s, r, input.task, interactive, notices)
+    return summary(r, tasks, {
+      states,
+      budget,
+      reviews,
+      questions,
+      next,
+      notices: interactive ? notices : [...notices, ...gates],
+      gates: interactive ? gates : [],
+    })
+  }
+  const tail = input.since === undefined
+  const size = mode === 'events' && !tail ? limit + 1 : limit
+  const ev = s.events(r.id, since, size, input.task, tail)
+  if (mode === 'events') return eventPage(r, ev, since, limit, input.task, tail)
   const header = [
     'AGY ORCHR    ' + headline(r),
     '工作区  ' + r.plan.project + '   更新 ' + fmtTime(r.updated),
